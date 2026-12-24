@@ -1,3 +1,4 @@
+vi.mock('@/lib/security/process-admission', async original => ({ ...await original<typeof import('@/lib/security/process-admission')>(), acquireProcessSlot: () => () => {} }));
 import fs from 'fs';
 import path from 'path';
 import { execFile } from 'child_process';
@@ -32,7 +33,7 @@ beforeEach(() => {
   vi.spyOn(fs, 'existsSync').mockReturnValue(true);
   vi.mocked(execFile).mockImplementation((...args: any[]) => {
     args[3](null, '{"ok":true}', '');
-    return { stdin } as any;
+    return { stdin, once: vi.fn() } as any;
   });
 });
 
@@ -58,19 +59,25 @@ describe('actual execFile boundaries (mocked, no Python or broker execution)', (
     },
   );
 
-  it.each(['sandbox', 'uat', 'test', 'prod', 'production', 'live', '', 'unexpected', ' SANDBOX '])(
-    'preserves Python credential selection for environment %j', async (environment) => {
+  it.each(['unexpected', 'sandbx', 'paper'])('never spawns the broker client for unrecognized environment %j', async (environment) => {
+    process.env.WEBULL_ENVIRONMENT = environment;
+    await expect(runWebull(['accounts'])).rejects.toThrow('WEBULL_ENVIRONMENT is not recognized');
+    expect(execFile).not.toHaveBeenCalled();
+  });
+
+  it.each(['sandbox', 'uat', 'test', 'prod', 'production', 'live', '', ' SANDBOX '])(
+    'passes the resolved environment and matching credentials for %j', async (environment) => {
       process.env.WEBULL_ENVIRONMENT = environment;
       await runWebull(['accounts']);
       const { args, options } = lastCall();
-      const sandbox = ['sandbox', 'uat', 'test'].includes(environment.trim().toLowerCase());
+      const sandbox = !['prod', 'production', 'live'].includes(environment);
       const suffix = sandbox ? 'SANDBOX' : 'PROD';
       expect(args[0]).toBe(path.join(process.cwd(), 'scripts', 'webull_client.py'));
       expect(options.env).toEqual({
         ...runtimeEnv(),
         [`WEBULL_APP_KEY_${suffix}`]: sandbox ? 'sentinel-sandbox-key' : 'sentinel-prod-key',
         [`WEBULL_APP_SECRET_${suffix}`]: sandbox ? 'sentinel-sandbox-secret' : 'sentinel-prod-secret',
-        WEBULL_REGION_ID: 'us', WEBULL_ENVIRONMENT: environment, WEBULL_RATE_LIMIT_PER_MIN: '24',
+        WEBULL_REGION_ID: 'us', WEBULL_ENVIRONMENT: sandbox ? 'sandbox' : 'prod', WEBULL_RATE_LIMIT_PER_MIN: '24',
         WEBULL_TOKEN_DIR: 'sentinel-token-dir', WEBULL_TRADING_ENABLED: 'false', WEBULL_LIVE_TRADING_ENABLED: 'false',
       });
     },

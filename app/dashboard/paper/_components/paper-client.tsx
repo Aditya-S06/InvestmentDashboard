@@ -108,13 +108,6 @@ function normalizeTrade(raw: any): PaperTrade {
       ? numeric(trade?.plannedRisk) > 0 && trade?.mae != null ? numeric(trade.mae) / numeric(trade.plannedRisk) : null
       : numeric(trade.maeR),
     exitEfficiency: trade?.exitEfficiency == null ? null : numeric(trade.exitEfficiency),
-    fills: Array.isArray(trade?.fills) ? trade.fills.map((fill: any) => ({
-      ...fill,
-      action: fill.action ?? fill.side,
-      kind: fill.kind ?? fill.type,
-      qty: numeric(fill.qty),
-      price: numeric(fill.price),
-    })) : [],
   };
 }
 
@@ -137,13 +130,29 @@ async function readJson(response: Response) {
   return data;
 }
 
+function normalizeReview(review: any): JournalReview { return {
+        ...review,
+        periodType: review.periodType ?? review.reviewType,
+        grade: review.grade == null ? null : numeric(review.grade),
+        whatWentWell: review.whatWentWell ?? null,
+        whatToImprove: review.whatToImprove ?? null,
+        focusNext: review.focusNext ?? null,
+        ruleAdherencePct: review.ruleAdherencePct == null
+          ? review.adherenceSnapshot?.percent == null ? null : numeric(review.adherenceSnapshot.percent)
+          : numeric(review.ruleAdherencePct),
+        netPnl: review.netPnl == null ? null : numeric(review.netPnl),
+}; }
+
 export function PaperClient() {
   const searchParams = useSearchParams();
   const [tab, setTab] = useState<Tab>('overview');
   const [account, setAccount] = useState<PaperAccount | null>(null);
   const [trades, setTrades] = useState<PaperTrade[]>([]);
+  const [positionsError, setPositionsError] = useState<string | null>(null);
   const [positions, setPositions] = useState<PaperTrade[]>([]);
   const [analytics, setAnalytics] = useState<JournalAnalytics>(EMPTY_ANALYTICS);
+  const [reviewCursor, setReviewCursor] = useState<string | null>(null);
+  const [reviewPageBusy, setReviewPageBusy] = useState(false);
   const [reviews, setReviews] = useState<JournalReview[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -164,6 +173,17 @@ export function PaperClient() {
   });
   const [savingReview, setSavingReview] = useState(false);
 
+  const loadReviewPage = async (cursor: string | null) => {
+    if (reviewPageBusy) return;
+    setReviewPageBusy(true);
+    try {
+      const data = await readJson(await apiFetch('/api/paper/reviews' + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''), { cache: 'no-store' }));
+      setReviews(data.items.map(normalizeReview));
+      setReviewCursor(data.nextCursor ?? null);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not load reviews.'); }
+    finally { setReviewPageBusy(false); }
+  };
+
   const loadData = useCallback(async (quiet = false) => {
     quiet ? setRefreshing(true) : setLoading(true);
     setError(null);
@@ -178,7 +198,7 @@ export function PaperClient() {
       const [accountData, tradesData, positionsData, analyticsData, reviewsData] = await Promise.all([
         readJson(accountResponse),
         readJson(tradesResponse),
-        readJson(positionsResponse),
+        readJson(positionsResponse).catch(cause => ({ unavailable: cause instanceof Error ? cause.message : 'Portfolio valuation unavailable' })),
         readJson(analyticsResponse),
         readJson(reviewsResponse),
       ]);
@@ -193,20 +213,11 @@ export function PaperClient() {
       }));
       setTrades(tradeItems.map(normalizeTrade));
       setPositions(positionItems.map(normalizeTrade));
+      setPositionsError(positionsData?.unavailable ?? null);
       setAnalytics(normalizeAnalytics(analyticsData, nextAccount));
       const reviewItems = Array.isArray(reviewsData) ? reviewsData : reviewsData?.items ?? reviewsData?.reviews ?? [];
-      setReviews(reviewItems.map((review: any) => ({
-        ...review,
-        periodType: review.periodType ?? review.reviewType,
-        grade: review.grade == null ? null : numeric(review.grade),
-        whatWentWell: review.whatWentWell ?? null,
-        whatToImprove: review.whatToImprove ?? null,
-        focusNext: review.focusNext ?? null,
-        ruleAdherencePct: review.ruleAdherencePct == null
-          ? review.adherenceSnapshot?.percent == null ? null : numeric(review.adherenceSnapshot.percent)
-          : numeric(review.ruleAdherencePct),
-        netPnl: review.netPnl == null ? null : numeric(review.netPnl),
-      })));
+      setReviews(reviewItems.map(normalizeReview));
+      setReviewCursor(reviewsData.nextCursor ?? null);
     } catch (loadError: any) {
       setError(loadError?.message || 'Could not load the paper journal.');
     } finally {
@@ -357,10 +368,11 @@ export function PaperClient() {
           </div>
         ) : (
           <>
-            {tab === 'overview' && (
+            {positionsError && (tab === 'overview' || tab === 'positions') && <div role="alert" className="rounded border border-border p-4 text-sm">{positionsError} <button className="underline" onClick={() => setTab('trades')}>Open Trades</button></div>}
+            {tab === 'overview' && !positionsError && (
               <OverviewTab account={account} analytics={analytics} currency={currency} positions={positions} onSelectTrade={setSelectedTrade} onNewTrade={openPlan} />
             )}
-            {tab === 'positions' && (
+            {tab === 'positions' && !positionsError && (
               <PositionsTab positions={positions} currency={currency} onSelectTrade={setSelectedTrade} onNewTrade={openPlan} />
             )}
             {tab === 'trades' && (
@@ -369,7 +381,7 @@ export function PaperClient() {
             {tab === 'analytics' && <AnalyticsTab analytics={analytics} currency={currency} />}
             {tab === 'calendar' && <CalendarTab analytics={analytics} currency={currency} />}
             {tab === 'reviews' && (
-              <ReviewsTab reviews={reviews} form={reviewForm} setForm={setReviewForm} saving={savingReview} onSave={() => void saveReview()} currency={currency} />
+              <ReviewsTab nextCursor={reviewCursor} pageBusy={reviewPageBusy} onPage={cursor => void loadReviewPage(cursor)} reviews={reviews} form={reviewForm} setForm={setReviewForm} saving={savingReview} onSave={() => void saveReview()} currency={currency} />
             )}
           </>
         )}
@@ -579,7 +591,10 @@ function CalendarTab({ analytics, currency }: { analytics: JournalAnalytics; cur
   );
 }
 
-function ReviewsTab({ reviews, form, setForm, saving, onSave, currency }: {
+function ReviewsTab({ reviews, form, setForm, saving, onSave, currency, nextCursor, pageBusy, onPage }: {
+  nextCursor: string | null;
+  pageBusy: boolean;
+  onPage: (cursor: string | null) => void;
   reviews: JournalReview[];
   form: { periodType: 'DAY' | 'WEEK'; periodStart: string; grade: string; whatWentWell: string; whatToImprove: string; focusNext: string };
   setForm: (value: any) => void;
@@ -609,8 +624,10 @@ function ReviewsTab({ reviews, form, setForm, saving, onSave, currency }: {
         </div>
       </section>
       <section className="space-y-3 lg:col-span-3">
+        <div className="flex gap-3 text-xs"><button disabled={pageBusy} onClick={() => onPage(null)}>Latest reviews</button><button disabled={pageBusy || !nextCursor} onClick={() => onPage(nextCursor)}>Older reviews</button></div>
         {reviews.length === 0 ? <EmptyState title="No reviews yet. End each session with one lesson." /> : reviews.map((review) => (
           <article key={review.id} className="rounded-lg border border-border bg-card p-4">
+            {review.detailUnavailable && <p role="status" className="text-xs">Some legacy review text exceeds the display limit and needs reconciliation.</p>}
             <div className="flex items-start justify-between gap-3">
               <div><p className="text-xs font-semibold">{review.periodType === 'DAY' ? 'Daily' : 'Weekly'} review · {new Date(review.periodStart).toLocaleDateString()}</p><p className="mt-0.5 text-[10px] text-muted-foreground">{review.tradeCount ?? 0} trades · {signedMoney(review.netPnl, currency)} · {review.ruleAdherencePct == null ? '—' : percent(review.ruleAdherencePct)} adherence</p></div>
               <span className="rounded-md bg-[#A19AD3]/10 px-2 py-1 font-mono text-xs font-bold text-[#A19AD3]">{review.grade ?? '—'}/5</span>

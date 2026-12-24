@@ -18,16 +18,35 @@ const ZERO = new Prisma.Decimal(0);
 const ONE_HUNDRED = new Prisma.Decimal(100);
 
 export function toDecimal(value: DecimalLike, field = 'value'): Prisma.Decimal {
+  // Bound parsing and fixed-point formatting independently of JSON body size.
+  if (typeof value === 'string' && (value.length > 128 || !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d{1,3})?$/i.test(value))) {
+    throw new Error(`${field} must be a bounded decimal`);
+  }
   if (typeof value === 'number' && !Number.isFinite(value)) {
     throw new Error(`${field} must be a finite number`);
   }
   try {
     const decimal = new Prisma.Decimal(value);
-    if (!decimal.isFinite()) throw new Error();
+    if (!decimal.isFinite() || (!decimal.isZero() && (decimal.e > 40 || decimal.e < -40)) || decimal.sd() > 40) throw new Error();
     return decimal;
   } catch {
     throw new Error(`${field} must be a valid decimal`);
   }
+}
+
+/** Validate external values before arithmetic; never round ledger inputs silently. */
+export function inputDecimal(value: DecimalLike, field: string, scale = 4): Prisma.Decimal {
+  const decimal = toDecimal(value, field);
+  if (decimal.decimalPlaces() > scale || decimal.abs().gte(new Prisma.Decimal(10).pow(20 - scale))) {
+    throw new Error(`${field} must fit Decimal(20,${scale}) without rounding`);
+  }
+  return decimal;
+}
+
+export function positiveInputDecimal(value: DecimalLike, field: string, scale = 4): Prisma.Decimal {
+  const decimal = inputDecimal(value, field, scale);
+  if (!decimal.gt(0)) throw new Error(`${field} must be greater than zero`);
+  return decimal;
 }
 
 export function positiveDecimal(value: DecimalLike, field: string): Prisma.Decimal {
@@ -97,7 +116,7 @@ export function assertRiskWithinLimit(
   const percent = riskPercent(riskValue, equityValue);
   const maximum = positiveDecimal(maximumPercent, 'maximumPercent');
   if (percent.gt(maximum)) {
-    throw new Error(`Trade risk ${percent.toDecimalPlaces(4).toFixed()}% exceeds ${maximum.toFixed()}% limit`);
+    throw new Error(`Trade risk ${percent.toPrecision(6)}% exceeds ${maximum.toPrecision(6)}% limit`);
   }
   return percent;
 }
@@ -128,9 +147,10 @@ export function applyFill(state: FillState, input: FillInput): FillResult {
     throw new Error(`Cannot fill a ${state.status.toLowerCase()} trade`);
   }
 
-  const qty = positiveDecimal(input.qty, 'qty');
-  const price = positiveDecimal(input.price, 'price');
-  const fee = nonNegativeDecimal(input.fee ?? 0, 'fee');
+  const qty = positiveInputDecimal(input.qty, 'qty', 6);
+  const price = positiveInputDecimal(input.price, 'price');
+  const fee = inputDecimal(input.fee ?? 0, 'fee');
+  if (fee.lt(0)) throw new Error('fee cannot be negative');
   const currentQty = nonNegativeDecimal(state.qty, 'current qty');
   const closedQty = nonNegativeDecimal(state.closedQty, 'closed qty');
   const priorFees = nonNegativeDecimal(state.fees, 'fees');
@@ -180,6 +200,13 @@ export function applyFill(state: FillState, input: FillInput): FillResult {
   }
 
   const nextRealized = grossRealized.minus(nextFees);
+  // Reject derived overflows before any ledger or balance write. PostgreSQL's
+  // money/average columns round to four decimals; quantity must remain exact.
+  inputDecimal(nextQty, 'result quantity', 6);
+  inputDecimal(nextClosedQty, 'closed quantity', 6);
+  for (const [name, value] of Object.entries({ cash: nextCash, fees: nextFees, realizedPnl: nextRealized, avgEntry, avgExit })) {
+    if (value !== null) inputDecimal(value.toDecimalPlaces(4), name);
+  }
   return {
     qty: nextQty,
     avgEntry,

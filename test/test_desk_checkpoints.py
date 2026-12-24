@@ -20,11 +20,12 @@ from desk_checkpoint import (CONFIG_FIELDS, DEFAULT_OPENROUTER_BASE_URL, assert_
                              compute_thread_id, effective_config, graph_use,
                              inspect_saved, inspection_workflow, listed, paths, remember, restore, upstream)
 from desk_process import Lock, atomic_json
+from desk_policy import VERSION
 from desk_supervisor import empty
 from subprocess_env import runtime_env
 
 VALUE = dict(ticker='AAPL', asOf='2026-10-01', depth='fast', analysts=['market'], assetType='stock')
-CONFIG = dict(desk_policy_version=1, max_tool_rounds=3, deep_think_llm='fixture-deep', quick_think_llm='fixture-quick', output_language='French',
+CONFIG = dict(desk_policy_version=VERSION, max_tool_rounds=2, deep_think_llm='fixture-deep', quick_think_llm='fixture-quick', output_language='French',
               benchmark_ticker='SPY', temperature=0.2, llm_max_retries=2, max_tokens=1000,
               api_key='NEVER_SAVE', backend_url='https://user:secret@invalid')
 # Validated non-secret restore settings shared by every fixture checkpoint.
@@ -70,6 +71,30 @@ class CheckpointTests(unittest.TestCase):
             graph.invoke({'company_of_interest': value['ticker'], 'trade_date': value['asOf'],
                           'asset_type': value['assetType'], 'messages': []}, config)
         return config
+
+    def test_old_policy_does_not_hide_current_checkpoint(self):
+        from desk_checkpoint import sidecars, directory_settings_path
+        current = self.checkpoint()['configurable']['thread_id']
+        saved = sidecars(self.user, 'AAPL')
+        self.assertEqual(saved[current]['graphSettings']['desk_policy_version'], VERSION)
+        saved['a' * len(current)] = {**saved[current], 'graphSettings': {**SETTINGS, 'desk_policy_version': VERSION - 1}}
+        atomic_json(directory_settings_path(self.user, 'AAPL'), saved)
+        item = listed(self.user, ['AAPL'])[0]
+        self.assertEqual([cp['threadId'] for cp in item['checkpoints']], [current])
+        self.assertIn('Older Desk budget policy', item['reason'])
+
+    def test_previous_manager_checkpoint_cannot_restore_stale_override(self):
+        from desk_checkpoint import sidecars, directory_settings_path, graph_settings
+        current = self.checkpoint()['configurable']['thread_id']
+        saved = sidecars(self.user, 'AAPL')
+        saved[current]['graphSettings']['deep_think_llm'] = 'anthropic/claude-haiku-5.5'
+        atomic_json(directory_settings_path(self.user, 'AAPL'), saved)
+        with self.assertRaisesRegex(ValueError, 'previous Desk manager'):
+            graph_settings(saved[current])
+        item = listed(self.user, ['AAPL'])[0]
+        self.assertEqual(item['checkpoints'], [])
+        self.assertIn('previous Desk manager', item['reason'])
+        self.assertIsNone(inspect_saved(self.user, VALUE))
 
     def test_valid_interruption_and_real_upstream_resume_input(self):
         config = self.checkpoint()

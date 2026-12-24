@@ -10,9 +10,13 @@ import { DeskEventLog } from '../../_components/desk-event-log';
 import { DeskMemoPane } from '../../_components/desk-memo-pane';
 import { DeskReport } from '../../_components/desk-report';
 import { DeskRunTimeline } from '../../_components/desk-run-timeline';
+import { DeskUsage } from '../../_components/desk-usage';
+import { DESK_POLICY } from '@/lib/desk/policy';
+import { deskRunResults } from '@/lib/desk/report';
 import {
   DESK_ANALYSTS,
   formatDeskTickerHeader,
+  parseDeskDepth,
   type DeskAnalyst,
   type DeskRunStatus,
   type DeskSignal,
@@ -134,6 +138,17 @@ function formatElapsed(fromIso: string, untilIso: string | null, nowMs: number):
   return `${minutes}:${seconds.toString().padStart(2, '0')}`;
 }
 
+// Clock ticks should not re-render the research panes or reparse Markdown.
+function DeskElapsed({ createdAt, finishedAt, status }: { createdAt: string; finishedAt: string | null; status: DeskRunStatus }) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!isLiveStatus(status)) return;
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [status]);
+  return <span className="tabular-nums">{formatElapsed(createdAt, finishedAt, nowMs)} elapsed</span>;
+}
+
 export default function DeskRunPage() {
   const params = useParams<{ id: string }>();
   const id = Array.isArray(params.id) ? params.id[0] : params.id;
@@ -144,7 +159,6 @@ export default function DeskRunPage() {
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const cancelPendingRef = useRef(false);
-  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const status = run ? parseStatus(run.status) : null;
 
@@ -176,12 +190,6 @@ export default function DeskRunPage() {
     };
   }, [id]);
 
-  useEffect(() => {
-    if (!status || !isLiveStatus(status)) return;
-    const timer = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [status]);
-
   const cancelRun = async () => {
     const signal = connectionRef.current?.signal;
     if (!id || !signal || signal.aborted || cancelPendingRef.current) return;
@@ -208,9 +216,13 @@ export default function DeskRunPage() {
   const canCancel = !!status && isLiveStatus(status);
   const progress = run && status ? deskDisplayedProgress(run, live, status) : null;
   const liveTicker = progress?.ticker;
+  const depth = parseDeskDepth(run?.depth ?? '');
+  const policy = depth ? DESK_POLICY[depth] : null;
+  const usageState = useMemo(() => run ? deskRunResults({ ...run, signal: parseSignal(run.signal) })
+    .find(result => result.ticker === liveTicker)?.finalState : null, [run, liveTicker]);
 
   return (
-    <main className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-6 py-10">
+    <main className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-4 py-8 sm:px-6">
       <header className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <Link href="/dashboard/desk" className="text-xs text-muted-foreground hover:text-foreground">
@@ -233,7 +245,7 @@ export default function DeskRunPage() {
               </div>
               <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                 <span>{run.depth}</span>
-                <span>{formatElapsed(run.createdAt, run.finishedAt, nowMs)}</span>
+                <DeskElapsed createdAt={run.createdAt} finishedAt={run.finishedAt} status={status} />
                 <span className={`rounded-full border px-2 py-0.5 ${statusClass(status)}`}>{status}</span>
                 {signal && <span className="rounded-full border border-border px-2 py-0.5">{signal}</span>}
               </div>
@@ -255,6 +267,12 @@ export default function DeskRunPage() {
 
       {run && status && progress && (
         <>
+          <div className="flex flex-wrap gap-x-6 gap-y-2 rounded-lg border border-border bg-card px-4 py-3 text-xs text-muted-foreground">
+            <span>Research date <strong className="ml-1 font-medium text-foreground">{run.asOf}</strong></span>
+            <span><strong className="font-medium text-foreground">{analysts.length}</strong> analysts selected</span>
+            {policy && <span title="Current policy for new runs; older runs retain their original limits.">Current limits <strong className="font-medium text-foreground">{policy.minutes} min · {policy.analystSeconds}s analyst stage · ${policy.budgetUsd.toFixed(2)} / ticker</strong></span>}
+            {run.tickers.length > 1 && <span>Tickers run sequentially</span>}
+          </div>
           <DeskRunTimeline
             analysts={analysts}
             phase={progress.tickerLive.phase}
@@ -279,9 +297,12 @@ export default function DeskRunPage() {
               finalState={run.finalState}
             />
           ) : (
-            <div className="grid min-h-0 gap-4 lg:grid-cols-2">
-              <DeskMemoPane agent={progress.tickerLive.memoAgent} text={progress.tickerLive.memoText} />
-              <DeskEventLog lines={live.log} omitted={live.omitted} />
+            <div className="space-y-4">
+              <DeskUsage state={usageState} />
+              <div className="grid min-h-0 gap-4 lg:grid-cols-[minmax(0,1.65fr)_minmax(0,1fr)]">
+                <DeskMemoPane key={liveTicker} agent={progress.tickerLive.memoAgent} text={progress.tickerLive.memoText} memos={progress.tickerLive.memos} />
+                <DeskEventLog lines={live.log} omitted={live.omitted} />
+              </div>
             </div>
           )}
           {run.error && <p className="text-sm text-[#ff1744]">{run.error}</p>}

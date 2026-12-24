@@ -6,10 +6,23 @@ function truthy(value: string | undefined): boolean {
 
 export type WebullEnvName = 'sandbox' | 'prod';
 
-export function getWebullEnvironment(): WebullEnvName {
-  const env = (process.env.WEBULL_ENVIRONMENT || 'sandbox').trim().toLowerCase();
+export const INVALID_ENVIRONMENT_MESSAGE =
+  'WEBULL_ENVIRONMENT is not recognized. Use sandbox or prod. Webull stays off until it is fixed.';
+
+/**
+ * Keep aligned with _environment() in scripts/webull_client.py. Unset or blank
+ * means sandbox; an unrecognized value is null, never a guess.
+ */
+export function resolveWebullEnvironment(): WebullEnvName | null {
+  const env = (process.env.WEBULL_ENVIRONMENT || '').trim().toLowerCase();
+  if (env === '' || env === 'sandbox' || env === 'uat' || env === 'test') return 'sandbox';
   if (env === 'prod' || env === 'production' || env === 'live') return 'prod';
-  return 'sandbox';
+  return null;
+}
+
+/** Display/audit label. An unrecognized value gets the cautious label; every gate refuses it. */
+export function getWebullEnvironment(): WebullEnvName {
+  return resolveWebullEnvironment() ?? 'prod';
 }
 
 export function isSandboxEnvironment(): boolean {
@@ -17,6 +30,7 @@ export function isSandboxEnvironment(): boolean {
 }
 
 export function isWebullConfigured(): boolean {
+  if (!resolveWebullEnvironment()) return false;
   const sandbox = isSandboxEnvironment();
   const key = sandbox
     ? process.env.WEBULL_APP_KEY_SANDBOX || process.env.WEBULL_APP_KEY
@@ -28,6 +42,7 @@ export function isWebullConfigured(): boolean {
 }
 
 export function requireWebullConfig(): { ok: true } | { ok: false; error: string } {
+  if (!resolveWebullEnvironment()) return { ok: false, error: INVALID_ENVIRONMENT_MESSAGE };
   if (!isWebullConfigured()) {
     return { ok: false, error: 'Webull is not configured. Set WEBULL_APP_KEY and WEBULL_APP_SECRET in .env.' };
   }
@@ -56,7 +71,12 @@ export type TradingGate =
   | { ok: true; environment: WebullEnvName }
   | { ok: false; error: string; code: string; status: number };
 
+const INVALID_ENVIRONMENT_GATE: TradingGate = {
+  ok: false, error: INVALID_ENVIRONMENT_MESSAGE, code: 'invalid_environment', status: 503,
+};
+
 export function assertTradingAllowed(killSwitch = false): TradingGate {
+  if (!resolveWebullEnvironment()) return INVALID_ENVIRONMENT_GATE;
   if (!isWebullConfigured()) {
     return { ok: false, error: 'Webull is not configured', code: 'not_configured', status: 503 };
   }
@@ -78,6 +98,7 @@ export function assertTradingAllowed(killSwitch = false): TradingGate {
  * flatten working orders during an incident.
  */
 export function assertRiskReducingAllowed(): TradingGate {
+  if (!resolveWebullEnvironment()) return INVALID_ENVIRONMENT_GATE;
   if (!isWebullConfigured()) {
     return { ok: false, error: 'Webull is not configured', code: 'not_configured', status: 503 };
   }

@@ -1,3 +1,4 @@
+import { workRateLimit } from '@/lib/security/work-rate-limit';
 export const dynamic = 'force-dynamic';
 
 // Lane: DISPLAY (screen-rendered watchlist grid) — source must be
@@ -14,6 +15,8 @@ const MAX_SYMBOLS = 40;
 export async function GET(req: NextRequest) {
   const auth = await requireUser();
   if (auth instanceof NextResponse) return auth;
+  const limited = workRateLimit(auth.userId, 'marketRead');
+  if (limited) return limited;
 
   const requested = (req.nextUrl.searchParams.get('symbols') || '')
     .split(',')

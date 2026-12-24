@@ -1,7 +1,15 @@
 'use client';
 
-export function RsiGauge({ value }: { value: number }) {
-  const rsi = Math.max(0, Math.min(100, value ?? 50));
+export function RsiGauge({ value }: { value: number | null | undefined }) {
+  if (value == null) {
+    return (
+      <div className="flex flex-col items-center">
+        <p className="text-[10px] text-muted-foreground mb-1">RSI (14)</p>
+        <p className="py-4 text-xs text-muted-foreground">Unavailable</p>
+      </div>
+    );
+  }
+  const rsi = Math.max(0, Math.min(100, value));
   const color = rsi > 70 ? '#ff1744' : rsi < 30 ? '#00c853' : '#ffa726';
   const label = rsi > 70 ? 'Overbought' : rsi < 30 ? 'Oversold' : 'Neutral';
 
@@ -33,7 +41,7 @@ export function RsiGauge({ value }: { value: number }) {
         />
         {/* Value text */}
         <text x="45" y="42" textAnchor="middle" fill={color} fontSize="16" fontWeight="bold" fontFamily="monospace">
-          {rsi?.toFixed?.(0) ?? '50'}
+          {rsi.toFixed(0)}
         </text>
       </svg>
       <p className="text-[9px] font-medium" style={{ color }}>{label}</p>

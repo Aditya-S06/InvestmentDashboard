@@ -4,6 +4,9 @@ import 'server-only';
 // engine. Webull-first target (D1). Must never be imported by client code
 // (see docs/market-data-lanes.md).
 import { runPython } from '@/lib/python-runner';
+import { ProcessBusyError } from '@/lib/security/process-admission';
+import { PaperApiError } from './error';
+import { PAPER_LIMITS } from './limits';
 import { calculateMfeMae } from './math';
 import type { DecimalLike, ExcursionResult, PaperSide, PriceBar } from './types';
 
@@ -38,30 +41,25 @@ export async function getPaperQuotes(
   symbols: string[],
 ): Promise<Record<string, PaperQuote | { symbol: string; error: string }>> {
   const unique = [...new Set(symbols.map(normalizeUsEquitySymbol))];
-  const entries = await Promise.all(
-    unique.map(async (symbol) => {
-      try {
-        return [symbol, await getPaperQuote(symbol)] as const;
-      } catch (error) {
-        return [
-          symbol,
-          { symbol, error: error instanceof Error ? error.message : 'Market data unavailable' },
-        ] as const;
+  if (unique.length > PAPER_LIMITS.quoteSymbols) throw new PaperApiError(`Portfolio exceeds the ${PAPER_LIMITS.quoteSymbols}-symbol valuation limit. Totals are unavailable; use the Trades view.`, 413);
+  const entries: [string, PaperQuote | { symbol: string; error: string }][] = [];
+  const deadline = Date.now() + PAPER_LIMITS.quoteSchedulingMs;
+  let next = 0;
+  let busy = false;
+  // A finite worker set drains this admitted request; no deployment-wide queue.
+  await Promise.all(Array.from({ length: Math.min(PAPER_LIMITS.quoteConcurrency, unique.length) }, async () => {
+    while (next < unique.length && !busy) {
+      if (Date.now() >= deadline) { busy = true; break; }
+      const symbol = unique[next++];
+      try { entries.push([symbol, await getPaperQuote(symbol)]); }
+      catch (error) {
+        if (error instanceof ProcessBusyError) { busy = true; break; }
+        entries.push([symbol, { symbol, error: error instanceof Error ? error.message : 'Market data unavailable' }]);
       }
-    }),
-  );
+    }
+  }));
+  if (busy) throw new ProcessBusyError();
   return Object.fromEntries(entries);
-}
-
-function historicalPeriod(openedAt: Date, closedAt: Date): string {
-  const days = Math.max(1, Math.ceil((closedAt.getTime() - openedAt.getTime()) / 86_400_000));
-  if (days <= 25) return '1mo';
-  if (days <= 80) return '3mo';
-  if (days <= 170) return '6mo';
-  if (days <= 350) return '1y';
-  if (days <= 700) return '2y';
-  if (days <= 1_750) return '5y';
-  return 'max';
 }
 
 export async function calculateHistoricalExcursion(input: {
@@ -72,19 +70,31 @@ export async function calculateHistoricalExcursion(input: {
   openedAt: Date;
   closedAt: Date;
   realizedPnl: DecimalLike;
-}): Promise<ExcursionResult | null> {
+}): Promise<ExcursionResult | { unavailableReason: string }> {
   try {
     const symbol = normalizeUsEquitySymbol(input.symbol);
-    const raw = await runPython(['historical', symbol, historicalPeriod(input.openedAt, input.closedAt)]);
-    if (!Array.isArray(raw)) return null;
+    const days = (input.closedAt.getTime() - input.openedAt.getTime()) / 86_400_000;
+    if (!Number.isFinite(days) || days < 0 || days > 18_300 || input.closedAt.getTime() > Date.now()) {
+      return { unavailableReason: 'Excursion unavailable: accounting dates are invalid or exceed 18,300 days.' };
+    }
     const from = input.openedAt.toISOString().slice(0, 10);
     const through = input.closedAt.toISOString().slice(0, 10);
+    const raw = await runPython(['historical-range', symbol, from, through]);
+    if (!Array.isArray(raw) || raw.length > 18_301) return { unavailableReason: 'Excursion unavailable: historical provider range or bar limit.' };
     const bars: PriceBar[] = raw
       .filter((bar) => typeof bar?.date === 'string' && bar.date >= from && bar.date <= through)
       .map((bar) => ({ date: bar.date, high: bar.high, low: bar.low, close: bar.close }));
-    if (bars.length === 0) return null;
+    if (bars.length === 0 || bars.length !== raw.length) return { unavailableReason: 'Excursion unavailable: no complete historical interval.' };
+    const dates = bars.map(bar => Date.parse(bar.date!));
+    // Permit weekends/holidays; flag clipped endpoints, duplicate days, and large
+    // gaps. A long trading halt is explicitly unavailable rather than guessed.
+    const gap = 7 * 86_400_000;
+    if (dates.some((date, i) => !Number.isFinite(date) || (i > 0 && (date <= dates[i - 1] || date - dates[i - 1] > gap))) ||
+      dates[0] - Date.parse(from) > gap || Date.parse(through) - dates[dates.length - 1] > gap) {
+      return { unavailableReason: 'Excursion unavailable: historical endpoints or continuity could not be verified.' };
+    }
     return calculateMfeMae(input.side, input.entry, input.qty, bars, input.realizedPnl);
   } catch {
-    return null;
+    return { unavailableReason: 'Excursion unavailable: historical market data could not be read.' };
   }
 }

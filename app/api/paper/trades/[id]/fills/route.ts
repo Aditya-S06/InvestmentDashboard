@@ -11,6 +11,9 @@ import {
   requirePaperUser,
 } from '@/lib/paper/http';
 import { executePaperFill, updateTradeExcursion } from '@/lib/paper/service';
+import { prisma } from '@/lib/prisma';
+import { workRateLimit } from '@/lib/security/work-rate-limit';
+import { fillPageInput, readFillPage } from '@/lib/paper/history';
 import type { FillSide, FillType } from '@/lib/paper/types';
 
 interface RouteContext {
@@ -20,9 +23,27 @@ interface RouteContext {
 const FILL_SIDES = new Set<FillSide>(['BUY', 'SELL']);
 const FILL_TYPES = new Set<FillType>(['ENTRY', 'ADD', 'REDUCE', 'EXIT']);
 
+export async function GET(request: Request, { params }: RouteContext) {
+  const userId = await requirePaperUser();
+  if (userId instanceof NextResponse) return userId;
+  const limited = workRateLimit(userId, 'paperRead');
+  if (limited) return limited;
+  try {
+    const input = fillPageInput(new URL(request.url));
+    const tradeId = (await params).id;
+    const trade = await prisma.paperTrade.findFirst({ where: { id: tradeId, userId }, select: { id: true } });
+    if (!trade) return NextResponse.json({ error: 'Trade not found' }, { status: 404 });
+    return paperJson(await readFillPage(userId, tradeId, input), { headers: { 'Cache-Control': 'no-store' } });
+  } catch (error) {
+    return paperError(error);
+  }
+}
+
 async function POSTHandler(request: Request, { params }: RouteContext) {
   const userId = await requirePaperUser();
   if (userId instanceof NextResponse) return userId;
+  const limited = workRateLimit(userId, 'paperWrite');
+  if (limited) return limited;
   try {
     const body = await readJsonObject(request);
     const side = String(body.side || '').toUpperCase() as FillSide;

@@ -12,6 +12,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { connectDeskStream, readDeskEventStream } from './stream-client';
 import { emptyDeskLiveState, reduceDeskStream } from './stream-state';
 import { deskResumeInput } from './types';
+import { createMemoryWorkRateBackend, setWorkRateBackendForTests } from '@/lib/security/work-rate-limit';
 import { deskRunResults } from './report';
 import { runtimeEnv } from '@/lib/subprocess-env';
 import { OwnedChildren, CHILD_EXIT_MS } from '../../test/desk-owned-children';
@@ -53,6 +54,19 @@ vi.mock('@/lib/prisma', () => ({ prisma: {
   $transaction: async (fn: any) => fn({ insightSession: { create: seam.session }, insightMessage: { create: seam.message } }),
 } }));
 
+// Production reads reports with SQL (executed for real in report-store.test.ts).
+// This keeps its owner, membership and ticker-selection rules over fixture rows.
+vi.mock('@/lib/desk/report-store', async original => ({
+  ...await original<typeof import('./report-store')>(),
+  readDeskRunForDisplay: async (id: string, userId: string, ticker?: string) => {
+    const row = (seam.db({ id, userId }), structuredClone([...seam.rows.values()].find(run => run.id === id && run.userId === userId) ?? null));
+    if (!row || (ticker && !row.tickers.includes(ticker))) return null;
+    const results = row.finalState?.deskResults?.results;
+    return { ...row, reportOversized: false, ...(ticker && results ? { finalState: { deskResults: {
+      version: 1, results: results.filter((item: { ticker: string }) => item.ticker === ticker) } } } : {}) };
+  },
+}));
+
 import { GET as list, POST as launch } from '../../app/api/desk/runs/route';
 import { GET as detail, DELETE as cancel } from '../../app/api/desk/runs/[id]/route';
 import { GET as stream } from '../../app/api/desk/runs/[id]/stream/route';
@@ -80,7 +94,8 @@ async function until<T>(read: () => T | Promise<T>, accept: (value: T) => boolea
   while (Date.now() < end) {
     const value = await read();
     if (accept(value)) return value;
-    await new Promise(resolve => setTimeout(resolve, 35));
+    // A full wait stays under the production summary limit of 240 reads a minute.
+    await new Promise(resolve => setTimeout(resolve, 75));
   }
   throw new Error('Offline acceptance condition timed out');
 }
@@ -231,6 +246,7 @@ it('launch → real supervisor → dropped/reconnected SSE → per-ticker REVIEW
 
 it('later corrupt/abrupt/error/timeout/cancel outcomes keep the first report through detail, stream and exports', async () => {
   for (const mode of ['corrupt', 'crash', 'error', 'timeout', 'cancel']) {
+    setWorkRateBackendForTests(createMemoryWorkRateBackend()); // each outcome is its own scenario
     modes = { AAPL: 'success', MSFT: ['timeout', 'cancel'].includes(mode) ? 'stall' : mode, NVDA: 'success' };
     budget = mode === 'timeout' ? 1.5 : 15;
     const id = await start({ ...input, tickers: Object.keys(modes), checkpoint: true });
@@ -257,7 +273,10 @@ it('later corrupt/abrupt/error/timeout/cancel outcomes keep the first report thr
     }
     expect((await insights(request(`/api/desk/runs/${id}/insights?ticker=AAPL`, 'POST'), context(id))).status).toBe(200);
     const zip = await download(request(`/api/desk/runs/${id}/download?format=zip&ticker=MSFT`), context(id));
-    expect(Object.keys(unzip(Buffer.from(await zip.arrayBuffer())))).toEqual(['AAPL-desk-report.md', 'out-AAPL.json']);
+    const files = unzip(Buffer.from(await zip.arrayBuffer()));
+    expect(Object.keys(files)).toEqual(['AAPL-desk-report.md', 'out-AAPL.json', 'report-status.json']);
+    expect(JSON.parse(files['report-status.json'])).toMatchObject({ incomplete: true, reports: [
+      { ticker: 'MSFT', status: mode === 'cancel' ? 'cancelled' : 'failed' }, { ticker: 'NVDA', status: 'skipped' }] });
     await cancel(request(`/api/desk/runs/${id}`, 'DELETE'), context(id));
     expect(await get(id)).toEqual(run); // terminal reconciliation is irreversible
   }

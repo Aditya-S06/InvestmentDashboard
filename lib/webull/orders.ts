@@ -4,7 +4,9 @@ import { createHash, randomUUID } from 'crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
 import { isUsEquitySymbol } from '@/lib/market/symbol';
+import { logServerError } from '@/lib/http/errors';
 import { runPython, runWebull } from '@/lib/python-runner';
+import { ProcessBusyError } from '@/lib/security/process-admission';
 import { pythonErrorMessage } from './payload';
 import {
   assertRiskReducingAllowed,
@@ -22,6 +24,8 @@ export class TradingError extends Error {
     message: string,
     public readonly status = 400,
     public readonly code = 'trading_error',
+    /** Set when an order may exist at the broker, so the client keeps tracking it. */
+    public readonly order?: ReturnType<typeof serializeOrder>,
   ) {
     super(message);
     this.name = 'TradingError';
@@ -167,18 +171,41 @@ export function validateTicket(input: TicketInput) {
   }
 }
 
+const usesLimit = (type: OrderType) => type === 'LIMIT' || type === 'STOP_LOSS_LIMIT';
+const usesStop = (type: OrderType) => type === 'STOP_LOSS' || type === 'STOP_LOSS_LIMIT';
+
 /**
- * Price the ticket carries itself. Client-supplied `lastPrice` is never used —
- * it is display-only and would let a caller zero out the notional cap.
+ * Price the ticket carries itself, from fields its order type actually uses.
+ * Client-supplied `lastPrice` is never used — it is display-only and would let
+ * a caller zero out the notional cap.
  */
 export function ticketReferencePrice(input: TicketInput): number {
-  const candidates = [input.limitPrice, input.stopPrice].filter(
-    (value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0,
-  );
+  const candidates = [
+    usesLimit(input.orderType) ? input.limitPrice : null,
+    usesStop(input.orderType) ? input.stopPrice : null,
+  ].filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0);
   return candidates.length > 0 ? Math.max(...candidates) : 0;
 }
 
-/** Server-side last price for orders that carry no price of their own (MARKET). */
+/** Only a buy limit caps its own fill price. A sell limit is a floor, and a stop can fill past its trigger. */
+function limitBoundsFill(input: TicketInput): boolean {
+  return input.side === 'BUY' && usesLimit(input.orderType);
+}
+
+/** One US option contract controls 100 shares. */
+function notionalOf(input: TicketInput, price: number): number {
+  return input.qty * price * (input.instrumentType === 'OPTION' ? 100 : 1);
+}
+
+function assertNotional(notional: number) {
+  if (notional > getMaxNotionalUsd()) {
+    throw new TradingError(
+      `Notional ${notional.toFixed(2)} exceeds WEBULL_MAX_NOTIONAL_USD (${getMaxNotionalUsd()})`,
+    );
+  }
+}
+
+/** Server-side last price for orders whose own price does not bound the fill. */
 export async function fetchReferencePrice(symbol: string): Promise<number | null> {
   try {
     const data = await runPython(['ticker', symbol]);
@@ -197,7 +224,9 @@ export async function enforceRiskLimits(input: TicketInput): Promise<{ reference
   validateTicket(input);
 
   let referencePrice = ticketReferencePrice(input);
-  if (!(referencePrice > 0)) {
+  // Already over the cap on its own price: no quote can bring it back under.
+  assertNotional(notionalOf(input, referencePrice));
+  if (!limitBoundsFill(input)) {
     const quoted = await fetchReferencePrice(input.symbol);
     if (!(quoted && quoted > 0)) {
       throw new TradingError(
@@ -206,14 +235,8 @@ export async function enforceRiskLimits(input: TicketInput): Promise<{ reference
         'quote_unavailable',
       );
     }
-    referencePrice = quoted;
-  }
-
-  const notional = input.qty * referencePrice;
-  if (notional > getMaxNotionalUsd()) {
-    throw new TradingError(
-      `Notional ${notional.toFixed(2)} exceeds WEBULL_MAX_NOTIONAL_USD (${getMaxNotionalUsd()})`,
-    );
+    referencePrice = Math.max(referencePrice, quoted);
+    assertNotional(notionalOf(input, referencePrice));
   }
 
   return { referencePrice };
@@ -234,8 +257,9 @@ function stockOrderDict(input: TicketInput, clientOrderId: string): Record<strin
     time_in_force: input.tif ?? 'DAY',
     entrust_type: 'QTY',
   };
-  if (input.limitPrice) order.limit_price = String(input.limitPrice);
-  if (input.stopPrice) order.stop_price = String(input.stopPrice);
+  // Never forward a leftover price the order type does not use (the ticket keeps both fields).
+  if (input.limitPrice && usesLimit(input.orderType)) order.limit_price = String(input.limitPrice);
+  if (input.stopPrice && usesStop(input.orderType)) order.stop_price = String(input.stopPrice);
   if (fractional) order.entrust_type = 'QTY';
   return order;
 }
@@ -402,38 +426,88 @@ export async function placeOrder(userId: string, input: TicketInput, ip?: string
   }
 
   const order = comboOrders(input, preview.clientOrderId);
-  try {
-    const webull = await pythonOrThrow(['place', input.accountId], { stdinJson: order, timeoutMs: 45000 });
-    const result = webull.result ?? webull;
-    const webullOrderId =
-      result?.order_id || result?.orderId || result?.data?.order_id || null;
+  const audit = (result: unknown) => writeBrokerAudit({
+    userId,
+    action: 'place',
+    clientOrderId: preview.clientOrderId,
+    ip,
+    payload: canonicalPayload(input),
+    result,
+  // The order's fate is already decided. A logging failure must not misreport it.
+  }).catch((error) => logServerError('broker/place-audit', error));
 
-    const updated = await prisma.brokerOrder.update({
+  const sent = await sendPlace(input.accountId, order);
+  if (sent.outcome !== 'accepted') {
+    const unknown = sent.outcome === 'unknown';
+    const row = await prisma.brokerOrder.update({
       where: { id: preview.id },
-      data: {
-        status: 'SUBMITTED',
-        webullOrderId: webullOrderId ? String(webullOrderId) : null,
-        rawPlace: result as object,
-      },
+      data: { status: unknown ? 'UNKNOWN' : 'REJECTED' },
+    }).catch((error) => {
+      // The row keeps its non-terminal SENDING status, so it is still tracked.
+      logServerError('broker/place-status', error);
+      return null;
     });
-
-    await writeBrokerAudit({
-      userId,
-      action: 'place',
-      clientOrderId: preview.clientOrderId,
-      ip,
-      payload: canonicalPayload(input),
-      result,
-    });
-
-    return { order: serializeOrder(updated), result };
-  } catch (error) {
-    await prisma.brokerOrder.update({
-      where: { id: preview.id },
-      data: { status: 'REJECTED' },
-    });
-    throw error;
+    await audit({ outcome: sent.outcome, error: sent.error });
+    if (unknown) {
+      throw new TradingError(OUTCOME_UNKNOWN_MESSAGE, 502, 'outcome_unknown', row ? serializeOrder(row) : undefined);
+    }
+    throw new TradingError(sent.error, sent.status, sent.code);
   }
+
+  const { result } = sent;
+  const webullOrderId = result?.order_id || result?.orderId || result?.data?.order_id || null;
+  const updated = await prisma.brokerOrder.update({
+    where: { id: preview.id },
+    data: {
+      status: 'SUBMITTED',
+      webullOrderId: webullOrderId ? String(webullOrderId) : null,
+      rawPlace: result as object,
+    },
+  }).catch((error) => {
+    logServerError('broker/place-status', error);
+    return null;
+  });
+  await audit(result);
+  if (!updated) {
+    throw new TradingError(
+      'Webull accepted this order, but it could not be saved here. Do not place it again. Check the Webull app.',
+      500,
+      'order_not_recorded',
+    );
+  }
+  return { order: serializeOrder(updated), result };
+}
+
+export const OUTCOME_UNKNOWN_MESSAGE =
+  'No clear answer from Webull. This order may be live. Check the Webull app before placing it again.';
+
+type PlaceReply = { order_id?: unknown; orderId?: unknown; data?: { order_id?: unknown } };
+type PlaceResult =
+  | { outcome: 'accepted'; result: PlaceReply }
+  | { outcome: 'not_sent' | 'rejected'; error: string; status: number; code: string }
+  | { outcome: 'unknown'; error: string };
+
+/** Only an explicit refusal, or proof nothing was sent, counts as a failure. Everything else is unknown. */
+async function sendPlace(accountId: string, order: unknown): Promise<PlaceResult> {
+  let data: { result?: PlaceReply; orderOutcome?: unknown } | null;
+  try {
+    data = await runWebull(['place', accountId], { stdinJson: order, timeoutMs: 45000 });
+  } catch (error) {
+    if (error instanceof ProcessBusyError) {
+      return { outcome: 'not_sent', error: 'The server is busy. The order was not sent.', status: 503, code: 'busy' };
+    }
+    // A killed or crashed helper may already have reached Webull.
+    logServerError('broker/place', error);
+    return { outcome: 'unknown', error: 'Webull helper did not finish' };
+  }
+  const error = pythonErrorMessage(data);
+  if (error) {
+    const outcome = data?.orderOutcome;
+    if (outcome === 'not_sent' || outcome === 'rejected') return { outcome, error, status: 502, code: 'webull_error' };
+    return { outcome: 'unknown', error };
+  }
+  if (data?.result == null) return { outcome: 'unknown', error: 'Unreadable Webull reply' };
+  return { outcome: 'accepted', result: data.result };
 }
 
 export async function cancelOrder(userId: string, clientOrderId: string, ip?: string | null) {
@@ -511,8 +585,15 @@ export async function replaceOrder(
 
   // A replace that does not grow exposure is risk-reducing and stays allowed
   // during a kill switch; anything larger goes through the full trading gate.
-  const currentNotional = currentTicket.qty * (ticketReferencePrice(currentTicket) || referencePrice);
-  const reduceOnly = nextTicket.qty * referencePrice <= currentNotional + 1e-9;
+  // Both sides use the same quote floor, so a sell compares like with like.
+  const currentPrice = limitBoundsFill(currentTicket)
+    ? ticketReferencePrice(currentTicket)
+    : Math.max(ticketReferencePrice(currentTicket), referencePrice);
+  // Lowering a short's limit makes it easier to open, which is not risk-reducing.
+  const easierShort = row.side === 'SHORT' && patch.limitPrice != null && patch.limitPrice < Number(row.limitPrice ?? 0);
+  const reduceOnly = !easierShort
+    && nextTicket.qty <= currentTicket.qty
+    && notionalOf(nextTicket, referencePrice) <= notionalOf(currentTicket, currentPrice) + 1e-9;
   const gate = reduceOnly ? assertRiskReducingAllowed() : assertTradingAllowed(await getKillSwitch());
   if (!gate.ok) throw new TradingError(gate.error, gate.status, gate.code);
 
@@ -538,7 +619,7 @@ export async function replaceOrder(
   return { order: serializeOrder(updated), result: webull.result ?? webull };
 }
 
-function mapStatus(raw: unknown, filledQty: number, qty: number): string {
+function mapStatus(raw: unknown, filledQty: number, qty: number, current?: string): string {
   const status = String(raw || '').toUpperCase();
   if (status.includes('CANCEL')) return 'CANCELLED';
   if (status.includes('FAIL') || status.includes('REJECT')) return 'REJECTED';
@@ -546,7 +627,8 @@ function mapStatus(raw: unknown, filledQty: number, qty: number): string {
   if (status.includes('FILL') && filledQty + 1e-9 >= qty) return 'FILLED';
   if (status.includes('FILL') || filledQty > 0) return filledQty + 1e-9 >= qty ? 'FILLED' : 'PARTIAL';
   if (status.includes('SUBMIT') || status.includes('PENDING') || status.includes('WORKING')) return 'SUBMITTED';
-  return status || 'SUBMITTED';
+  // A reply without a status proves nothing about an order we are unsure of.
+  return status || (current === 'UNKNOWN' ? 'UNKNOWN' : 'SUBMITTED');
 }
 
 export async function refreshOrderDetail(userId: string, clientOrderId: string) {
@@ -556,7 +638,7 @@ export async function refreshOrderDetail(userId: string, clientOrderId: string) 
   const detail = webull.order ?? webull;
   const filledQty = num(detail.filled_qty ?? detail.filledQty ?? detail.cum_filled_qty, Number(row.filledQty));
   const avg = detail.avg_filled_price ?? detail.avgFillPrice ?? detail.filled_price ?? detail.filledPrice;
-  const status = mapStatus(detail.order_status ?? detail.orderStatus ?? detail.status, filledQty, Number(row.qty));
+  const status = mapStatus(detail.order_status ?? detail.orderStatus ?? detail.status, filledQty, Number(row.qty), row.status);
   const updated = await prisma.brokerOrder.update({
     where: { id: row.id },
     data: {
@@ -680,7 +762,10 @@ export function serializeOrder(row: {
 
 export function tradingErrorResponse(error: unknown) {
   if (error instanceof TradingError) {
-    return { status: error.status, body: { error: error.message, code: error.code } };
+    return {
+      status: error.status,
+      body: { error: error.message, code: error.code, ...(error.order ? { order: error.order } : {}) },
+    };
   }
   const message = error instanceof Error ? error.message : 'Trading request failed';
   return { status: 500, body: { error: message } };

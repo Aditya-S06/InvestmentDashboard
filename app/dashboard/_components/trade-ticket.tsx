@@ -99,9 +99,13 @@ export function TradeTicket({ draft, onClose }: { draft: TradeTicketDraft; onClo
   const qtyNum = Number(qty);
   const limitNum = Number(limitPrice);
   const notional = useMemo(() => {
-    const px = orderType === 'MARKET' ? draft.lastPrice || 0 : limitNum;
-    return (Number.isFinite(qtyNum) ? qtyNum : 0) * (Number.isFinite(px) ? px : 0);
-  }, [qtyNum, limitNum, orderType, draft.lastPrice]);
+    const px = orderType === 'MARKET' ? draft.lastPrice || 0
+      : orderType === 'STOP_LOSS' ? Number(stopPrice)
+        // A sell limit is a floor, so the server prices it from the quote when that is higher.
+        : side === 'BUY' ? limitNum : Math.max(limitNum || 0, draft.lastPrice || 0);
+    return (Number.isFinite(qtyNum) ? qtyNum : 0) * (Number.isFinite(px) ? px : 0)
+      * (instrumentType === 'OPTION' ? 100 : 1);
+  }, [qtyNum, limitNum, stopPrice, side, instrumentType, orderType, draft.lastPrice]);
 
   const payload = useCallback(
     () => ({
@@ -192,12 +196,14 @@ export function TradeTicket({ draft, onClose }: { draft: TradeTicketDraft; onClo
       if (!res.ok || data?.error) {
         setError(data?.error ?? 'Place failed');
         toast.error(data?.error ?? 'Place failed');
+        // An order with an unknown outcome may be live: keep polling it.
+        if (data?.order) setWorking(data.order);
         return;
       }
       setWorking(data.order);
       toast.success(`${live ? 'LIVE' : 'Sandbox'} order sent: ${side} ${qty} ${symbol}`);
-    } catch (e: any) {
-      setError(e?.message ?? 'Place failed');
+    } catch {
+      setError('Connection lost. This order may have been sent. Check the blotter and Webull before placing it again.');
     } finally {
       setBusy(false);
     }
@@ -464,13 +470,16 @@ export function TradeTicket({ draft, onClose }: { draft: TradeTicketDraft; onClo
               <div className="font-medium">
                 {working.status} · filled {working.filledQty}/{working.qty}
               </div>
+              {working.status === 'UNKNOWN' && (
+                <p className="mt-1 text-amber-200">Webull has not confirmed this order. It may be live, so check Webull before placing it again.</p>
+              )}
               {working.environment === 'prod' && working.status === 'FILLED' && (
                 <p className="mt-1 text-[#00c853]">Filled — journal updated</p>
               )}
               {working.environment === 'sandbox' && working.terminal && (
                 <p className="mt-1 text-amber-200">Sandbox fill recorded (not in personal journal).</p>
               )}
-              {['SUBMITTED', 'PARTIAL', 'SENDING', 'PREVIEWED'].includes(working.status) && (
+              {['SUBMITTED', 'PARTIAL', 'SENDING', 'PREVIEWED', 'UNKNOWN'].includes(working.status) && (
                 <button
                   type="button"
                   className="mt-2 rounded-md border border-border px-2 py-1"
@@ -499,7 +508,7 @@ export function TradeTicket({ draft, onClose }: { draft: TradeTicketDraft; onClo
             </button>
             <button
               type="button"
-              disabled={busy || disabled || !previewId || (live && liveConfirm !== 'LIVE') || (live && !placeArmed)}
+              disabled={busy || disabled || !previewId || working?.status === 'UNKNOWN' || (live && liveConfirm !== 'LIVE') || (live && !placeArmed)}
               onClick={runPlace}
               className="flex-1 rounded-md bg-[#00c853] px-3 py-2 font-semibold text-black disabled:opacity-40"
             >

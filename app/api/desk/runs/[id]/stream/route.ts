@@ -17,6 +17,7 @@ import {
 import { deskCursorScope, InvalidDeskCursor, validateDeskCursor } from '@/lib/desk/stream-file';
 import { prisma } from '@/lib/prisma';
 import { DESK_RECONCILE_FRESH_MS } from '@/lib/desk/limits';
+import { acquireDeskStream, DeskStreamBusy, DESK_STREAM_LIMITS } from '@/lib/desk/stream-admission';
 
 interface RouteContext {
   params: Promise<{ id: string }>;
@@ -41,7 +42,16 @@ export async function GET(req: NextRequest, { params }: RouteContext) {
     return NextResponse.json({ error: 'Conflicting Desk stream cursors' }, { status: 400 });
   }
   const after = query[0] ?? header;
+  let release: () => void;
+  try { release = acquireDeskStream(run.userId, run.id); } catch (error) {
+    if (!(error instanceof DeskStreamBusy)) throw error;
+    return NextResponse.json({ error: error.message }, {
+      status: error.status,
+      headers: { 'Retry-After': String(DESK_STREAM_LIMITS.retryAfterSeconds), 'Cache-Control': 'no-store' },
+    });
+  }
   try { validateDeskCursor(eventsPath, scope, after); } catch (error) {
+    release();
     if (error instanceof InvalidDeskCursor) return NextResponse.json({ error: error.message }, { status: 400 });
     throw error;
   }
@@ -60,6 +70,7 @@ export async function GET(req: NextRequest, { params }: RouteContext) {
             if (performance.now() - checkedAt < DESK_RECONCILE_FRESH_MS) return false;
             checkedAt = performance.now();
             await finalizeDeskRun(runId, userId);
+            if (connection.signal.aborted) return false;
             const current = await prisma.deskRun.findFirst({
               where: { id: runId, userId },
               select: { status: true },
@@ -80,21 +91,36 @@ export async function GET(req: NextRequest, { params }: RouteContext) {
         // Control message has no replay ID; only persisted JSONL records advance it.
         if (terminalStatus && !connection.signal.aborted) yield frame('desk_status', { status: terminalStatus });
       } finally {
-        req.signal.removeEventListener('abort', abort);
+        dispose();
       }
   }
   const iterator = frames();
   let streamController: ReadableStreamDefaultController<Uint8Array>;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  let stopping: Promise<void> | undefined;
+  const dispose = () => {
+    clearTimeout(deadline);
+    req.signal.removeEventListener('abort', abort);
+    release();
+  };
   const abort = () => {
     connection.abort();
+    clearTimeout(deadline);
     req.signal.removeEventListener('abort', abort);
     // Also release the generator's file handle when paused at a yielded record.
-    void iterator.return(undefined).catch(() => {});
+    // Keep admission until any pending read/status work has actually unwound.
+    stopping ??= iterator.return(undefined).then(() => {}, () => {}).finally(dispose);
     try { streamController?.close(); } catch { /* already cancelled */ }
   };
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       streamController = controller;
+      deadline = setTimeout(() => {
+        // One bounded control frame, no replay ID. Even a terminal run may still
+        // have unread history; tell the client this EOF is a rotation, not completion.
+        try { controller.enqueue(frame('desk_reconnect', {})); } catch { /* already closed */ }
+        abort();
+      }, DESK_STREAM_LIMITS.lifetimeMs);
       if (req.signal.aborted) abort();
       else req.signal.addEventListener('abort', abort, { once: true });
     },
@@ -102,7 +128,7 @@ export async function GET(req: NextRequest, { params }: RouteContext) {
       try {
         const next = await iterator.next();
         if (connection.signal.aborted) return;
-        if (next.done) controller.close(); else controller.enqueue(next.value);
+        if (next.done) { dispose(); controller.close(); } else controller.enqueue(next.value);
       } catch (error) {
         if (!connection.signal.aborted) controller.error(error);
         abort();
@@ -111,7 +137,7 @@ export async function GET(req: NextRequest, { params }: RouteContext) {
     cancel() {
       // Dropping SSE must not kill the detached Python child.
       abort();
-      return iterator.return(undefined).then(() => {});
+      return stopping;
     },
   }, { highWaterMark: 0 }); // No speculative replay; one frame per consumer pull.
 

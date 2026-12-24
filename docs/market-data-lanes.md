@@ -45,7 +45,7 @@ DISPLAY — screen-rendered, display-licensed source only, never Webull:
   charts (`trade-detail-drawer`, `paper-client`). Current: Yahoo OHLCV.
   Target: Stooq EOD CSV (TradingView embed is the fallback, D2 decision).
 - `GET /api/market/macro` → dashboard macro strip, polled every 60s
-  (`quotes-provider.tsx`). Current: Yahoo `^VIX`/`^GSPC`/`^TNX`.
+  (`quotes-provider.tsx`). Current: Yahoo `^VIX`/`^GSPC`/`^TNX`/`^IRX`.
   Target: Finnhub quotes + FRED for rates.
 - `GET /api/market/search` → `ticker-search.tsx`. Current: static dict +
   Yahoo fallback. Target: Finnhub symbol search (verify Webull instrument

@@ -1,9 +1,21 @@
 import { DESK_STREAM_EVENTS, deskStreamDelay, deskStreamTerminal, parseDeskCursor, type DeskStreamEvent } from './stream-protocol';
 
 class PermanentStreamError extends Error {}
+class BusyStreamError extends Error {
+  constructor(readonly retryAfterMs: number) { super('Desk stream is busy.'); }
+}
+
+function retryAfterDelay(response: Response): number {
+  const value = response.headers.get('Retry-After')?.trim();
+  if (!value) return 0;
+  const delay = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+  // Bound timer arithmetic; malformed hints fall back to exponential backoff.
+  return Number.isFinite(delay) ? Math.min(Math.max(delay, 0), 86_400_000) : 0;
+}
 
 function checkResponse(response: Response) {
   if (response.ok) return;
+  if (response.status === 429 || response.status === 503) throw new BusyStreamError(retryAfterDelay(response));
   const message = response.status === 401 || response.status === 403 ? 'Desk access expired or is unavailable.'
     : response.status === 404 ? 'Run not found.'
       : response.status === 400 ? 'Invalid or stale stream cursor. Reload this run.' : 'Could not connect to this run.';
@@ -17,6 +29,7 @@ function checkResponse(response: Response) {
 export async function readDeskEventStream(
   response: Response, signal: AbortSignal, onEvent: (event: DeskStreamEvent) => void,
   onActivity: () => void = () => undefined,
+  onReconnect: () => void = () => undefined,
 ): Promise<void> {
   const reader = response.body?.getReader();
   if (!reader) throw new Error('Missing Desk stream');
@@ -38,6 +51,10 @@ export async function readDeskEventStream(
         const field = (name: string) => fields.filter(line => line.startsWith(`${name}:`))
           .map(line => line.slice(name.length + 1).replace(/^ /, ''));
         const name = field('event').at(-1);
+        if (name === 'desk_reconnect') {
+          if (!signal.aborted) onReconnect();
+          continue; // Control frames never advance a durable replay cursor.
+        }
         if (!name || !DESK_STREAM_EVENTS.has(name)) continue;
         const id = field('id').at(-1) ?? '';
         const data: unknown = JSON.parse(field('data').join('\n'));
@@ -54,7 +71,7 @@ export async function readDeskEventStream(
   }
 }
 
-type Run = { id: string; status: string };
+type Run = { id: string; status: string; updatedAt?: string };
 
 /** One owner for requests, polling, replay cursor, backoff and unmount cancellation. */
 export async function connectDeskStream<T extends Run>(options: {
@@ -68,10 +85,19 @@ export async function connectDeskStream<T extends Run>(options: {
   let terminal = false;
   let delay = 500;
   let loaded = false;
-  const refresh = async (signal: AbortSignal) => {
-    const response = await request(base, { cache: 'no-store', signal });
+  let snapshot: T | undefined;
+  const refresh = async (signal: AbortSignal, full = false) => {
+    const response = await request(loaded && !full ? `${base}?view=summary` : base, { cache: 'no-store', signal });
     checkResponse(response);
-    const run = await response.json() as T;
+    let run = await response.json() as T & { view?: string };
+    if (signal.aborted) return;
+    if (run.view === 'summary') {
+      if (run.id !== options.runId || typeof run.updatedAt !== 'string') throw new Error('Invalid run summary');
+      if (snapshot?.updatedAt === run.updatedAt && snapshot.status === run.status) return;
+      const detail = await request(base, { cache: 'no-store', signal });
+      checkResponse(detail);
+      run = await detail.json() as T;
+    }
     if (run.id !== options.runId || !['queued', 'running', 'completed', 'review', 'failed', 'cancelled'].includes(run.status)) {
       throw new Error('Invalid run response');
     }
@@ -80,6 +106,7 @@ export async function connectDeskStream<T extends Run>(options: {
     if (terminal && !deskStreamTerminal(run.status)) return;
     terminal = deskStreamTerminal(run.status);
     loaded = true;
+    snapshot = run;
     options.onRun(run);
   };
   while (!options.signal.aborted) {
@@ -92,6 +119,8 @@ export async function connectDeskStream<T extends Run>(options: {
     let poll: Promise<void> | undefined;
     let permanent: PermanentStreamError | undefined;
     let progressed = false;
+    let rotate = false;
+    let retryAfterMs: number | undefined;
     try {
       if (!loaded) await refresh(connection.signal);
       if (connection.signal.aborted) throw new Error('Connection aborted');
@@ -111,6 +140,7 @@ export async function connectDeskStream<T extends Run>(options: {
             if (terminal) return;
           } catch (error) {
             if (error instanceof PermanentStreamError) { permanent = error; abort(); return; }
+            if (error instanceof BusyStreamError) { retryAfterMs = error.retryAfterMs; abort(); return; }
           }
         }
       })();
@@ -126,9 +156,10 @@ export async function connectDeskStream<T extends Run>(options: {
         options.onEvent(event);
         cursor = event.id;
         progressed = true;
-      }, activity);
+      }, activity, () => { rotate = true; });
     } catch (error) {
       if (error instanceof PermanentStreamError) permanent = error;
+      if (error instanceof BusyStreamError) retryAfterMs = error.retryAfterMs;
       // Network errors, EOF and transient HTTP failures reconnect below.
     } finally {
       abort();
@@ -138,12 +169,20 @@ export async function connectDeskStream<T extends Run>(options: {
     }
     if (options.signal.aborted) return;
     if (permanent) { options.onError(permanent.message); return; }
+    if (retryAfterMs !== undefined) {
+      // Do not add detail polling during admission rejection. Retain the cursor
+      // and retry even if an already-terminal run still needs its first replay.
+      await deskStreamDelay(Math.max(delay, retryAfterMs), options.signal);
+      delay = Math.min(delay * 2, 10_000);
+      continue;
+    }
     // EOF, including ticker done/error, is never a substitute for aggregate reconciliation.
     const reconcile = new AbortController();
     const stop = () => reconcile.abort();
     options.signal.addEventListener('abort', stop, { once: true });
     const timer = setTimeout(stop, 10_000);
-    try { await refresh(reconcile.signal); } catch (error) {
+    try { await refresh(reconcile.signal, true); } catch (error) {
+      if (error instanceof BusyStreamError) retryAfterMs = error.retryAfterMs;
       if (!options.signal.aborted && error instanceof PermanentStreamError) {
         options.onError(error.message); return;
       }
@@ -151,7 +190,11 @@ export async function connectDeskStream<T extends Run>(options: {
       clearTimeout(timer);
       options.signal.removeEventListener('abort', stop);
     }
-    if (options.signal.aborted || terminal) return;
+    if (retryAfterMs !== undefined) {
+      await deskStreamDelay(Math.max(delay, retryAfterMs), options.signal);
+      continue;
+    }
+    if (options.signal.aborted || (terminal && !rotate)) return;
     if (progressed) delay = 500;
     await deskStreamDelay(delay, options.signal);
     delay = Math.min(delay * 2, 10_000);

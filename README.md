@@ -1,5 +1,7 @@
 # Investment Dashboard
 
+Planning a personal deployment? See the [Google Cloud plan](docs/google-cloud-deployment.md) and [CI/CD and rollback guide](docs/oracle-release-workflow.md). Both describe proposed work.
+
 **Identity hardening:** this version requires restricted runtime and identity database
 logins. Follow [identity and database operations](docs/identity-hardening.md) before
 starting it. Apply SQL migrations; `db push` alone is insufficient. Settings → Account
@@ -17,7 +19,7 @@ Live market data is sourced from [Yahoo Finance](https://finance.yahoo.com/) via
 - **Detail modal** — Price history, RSI/MACD, analyst consensus, news with credibility tags, Kelly position sizing, and exit alerts.
 - **Quant layer** (`/api/market/full`) — Pre-computed `quant_indicators`, `risk_metrics`, `predictive` forecast, and `strategy_signals` (regime, ATR sizing) from `scripts/market_data.py`; legacy `technicals` and `risk.score` unchanged. Includes `data_sources` (Yahoo for quotes/history).
 - **Webull broker panel** (admin) — Accounts, positions, and balances, plus separately gated order APIs; trading flags default off. OpenAPI requires `WEBULL_APP_KEY` / `WEBULL_APP_SECRET`. Pricing stays on Yahoo.
-- **Macro ribbon** — VIX, S&P 500, 10Y Treasury, Fed Funds, and US market open/closed status.
+- **Macro ribbon** — VIX, S&P 500, 10Y Treasury, 3M T-Bill (a live proxy for short-term rates), and US market open/closed status.
 - **Ticker search** — Autocomplete and direct symbol entry.
 - **Authentication** — Email/password sign-in with NextAuth.js; per-user watchlists persisted in the database.
 - **Optional API keys** — Alpha Vantage and Polygon.io keys can be stored per user (settings modal).
@@ -327,7 +329,7 @@ itself down without signing in or placing an order.
 | `WEBULL_APP_KEY` | Optional | Webull OpenAPI app key (admin broker panel only) |
 | `WEBULL_APP_SECRET` | Optional | Webull OpenAPI app secret |
 | `WEBULL_REGION_ID` | Optional | Default `us` |
-| `WEBULL_ENVIRONMENT` | Optional | `prod` or `uat` |
+| `WEBULL_ENVIRONMENT` | Optional | `sandbox` (default, also `uat`) or `prod`. Any other value turns Webull off |
 | `WEBULL_RATE_LIMIT_PER_MIN` | Optional | Default `30` |
 
 See [`.env.example`](.env.example) for a template.
@@ -339,9 +341,15 @@ service manager). TradingAgents `.env` and `.env.enterprise` are deliberately no
 loaded by the app runner. Restart the parent to apply configuration changes.
 
 - `OPENROUTER_BASE_URL`: default `https://openrouter.ai/api/v1`.
-- `DESK_DEEP_MODEL`: code default `deepseek/deepseek-v4-pro`;
-  `DESK_QUICK_MODEL`: code default `google/gemini-3.5-flash`. These are configured
-  IDs, not a claim of current provider availability; select models your account supports.
+- `DESK_DEEP_MODEL` defaults to `google/gemini-4-hydrogen` for the research
+  and portfolio managers in every mode. Use a real-time model. The manager
+  price ceilings are $1.50 input and $7.50 output per million tokens.
+  Deep mode requests high reasoning effort and Fast and Standard use medium.
+  Desk migrates the former `anthropic/claude-haiku-5.5` override to real-time
+  Gemini for new runs. Other model overrides remain in effect. Start a new
+  run for checkpoints created with the previous manager model.
+  `DESK_QUICK_MODEL` defaults to `deepseek/deepseek-v4.1-flash`.
+  Check that your provider and account support the selected model IDs.
 - `DESK_DATA_ROOT`: parent-only path, default `<repo>/.data/desk`. Parent passes
   resolved results/cache/memory paths to Python. Results are `{root}/{userId}/{runId}`,
   memory `{root}/{userId}/trading_memory.md`, checkpoints

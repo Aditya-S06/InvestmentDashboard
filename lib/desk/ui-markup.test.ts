@@ -8,6 +8,9 @@ import { DeskLaunchForm } from '../../app/dashboard/desk/_components/desk-launch
 import { DeskReport } from '../../app/dashboard/desk/_components/desk-report';
 import { DeskEventLog } from '../../app/dashboard/desk/_components/desk-event-log';
 import { DeskRunTimeline } from '../../app/dashboard/desk/_components/desk-run-timeline';
+import { DeskMarkdown } from '../../app/dashboard/desk/_components/desk-markdown';
+import { DeskMemoPane } from '../../app/dashboard/desk/_components/desk-memo-pane';
+import { DeskUsage } from '../../app/dashboard/desk/_components/desk-usage';
 import { DESK_DISPLAY_EVENT_LIMIT, emptyDeskLiveState, reduceDeskStream } from './stream-state';
 
 // Real server-rendered markup contracts; no browser, DOM interaction or accessibility-tree claim.
@@ -51,4 +54,58 @@ it.each(['failed', 'cancelled'] as const)('timeline marks an interrupted phase a
     analysts: ['market'], phase: 'analysts', agentStatus: {}, debateRound: null, debateSide: null, runStatus,
   }));
   expect(html).toContain(`Analysts · ${runStatus}`);
+});
+
+it('renders real Markdown, including tables, without executable HTML or remote images', () => {
+  const html = renderToStaticMarkup(React.createElement(DeskMarkdown, { content: [
+    '## Evidence', '**Revenue** is improving.', '- First item\n- Second item',
+    '| Metric | Value |\n| --- | --- |\n| Growth | 12% |',
+    '```\nconst sample = 1;\n```', '[Source](https://example.com/report)',
+    '[Unsafe](javascript:alert%281%29)', '<script>alert(1)</script>',
+    '![Chart](https://example.com/tracker.png)',
+  ].join('\n\n') }));
+  expect(html).toContain('>Evidence</h3>'); expect(html).toContain('<strong>Revenue</strong>');
+  expect(html).toContain('<ul'); expect(html).toContain('<table'); expect(html).toContain('<pre');
+  expect(html).toContain('rel="noopener noreferrer"');
+  expect(html).not.toMatch(/<script|<img|href="javascript:/);
+  expect(html).not.toContain('tracker.png'); expect(fetch).not.toHaveBeenCalled();
+});
+
+it('live memos render formatted analysis and offer earlier agent memos', () => {
+  const html = renderToStaticMarkup(React.createElement(DeskMemoPane, {
+    agent: 'news', text: '**Latest evidence**', memos: { market: 'Earlier evidence', news: '**Latest evidence**' },
+  }));
+  expect(html).toContain('<strong>Latest evidence</strong>');
+  expect(html).toContain('aria-label="Agent memo"'); expect(html).toContain('Market analyst</option>');
+  expect(html).toContain('Follow latest');
+});
+
+it('distinguishes working, done and waiting agents with text and explains the stage', () => {
+  const html = renderToStaticMarkup(React.createElement(DeskRunTimeline, {
+    analysts: ['market', 'news'], phase: 'analysts', agentStatus: { market: 'running', news: 'done' },
+    debateRound: null, debateSide: null, runStatus: 'running',
+  }));
+  expect(html).toContain('Market analyst · Working'); expect(html).toContain('News analyst · Done');
+  expect(html).toContain('Memory log · Waiting'); expect(html).toContain('Stage 1 of 6');
+  expect(html).toContain('gather evidence in parallel'); expect(html).toContain('aria-current="step"');
+});
+
+it('unknown tokens in pending usage are never shown as NaN or confirmed charges', () => {
+  const html = renderToStaticMarkup(React.createElement(DeskUsage, { state: {
+    desk_usage: { spent_usd: .01, reserved_usd: .02, budget_usd: 1, attempts: [{ tier: 'quick', node: 'market', status: 'pending' }], tools: [] },
+  } }));
+  expect(html).not.toContain('NaN'); expect(html).toContain('pending/unknown');
+  expect(html).toContain('in progress'); expect(html).toContain('not confirmed charges');
+});
+
+it('failed research with retained memos has no completed signal or enabled report actions', () => {
+  const html = renderToStaticMarkup(React.createElement(DeskReport, {
+    runId: 'offline', tickers: ['NVDA'], asOf: '2026-10-14', depth: 'fast', analysts: ['news'],
+    assetType: 'stock', checkpoint: false, status: 'failed', signal: null, params: null,
+    finalState: { deskResults: { version: 1, results: [{ ticker: 'NVDA', status: 'failed', signal: null,
+      finalState: { news_report: 'Preserved complete news memo' }, error: 'Model output truncated; research incomplete' }] } },
+  }));
+  expect(html).toContain('Incomplete research'); expect(html).toContain('no final signal');
+  expect(html).toContain('completed agent notes are retained');
+  expect(html).toMatch(/<button[^>]*disabled=""[^>]*>[\s\S]*?Send to Insights/);
 });

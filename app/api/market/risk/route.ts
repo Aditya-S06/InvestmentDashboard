@@ -1,3 +1,4 @@
+import { workRateLimit } from '@/lib/security/work-rate-limit';
 export const dynamic = 'force-dynamic';
 
 // Lane: NONDISPLAY, internal-only (no callers today; D3 moves or removes it).
@@ -11,6 +12,8 @@ import { runPython } from '@/lib/python-runner';
 export async function GET(req: NextRequest) {
   const auth = await requireUser();
   if (auth instanceof NextResponse) return auth;
+  const limited = workRateLimit(auth.userId, 'marketRead');
+  if (limited) return limited;
 
   const symbol = normalizeMarketSymbol(req.nextUrl.searchParams.get('symbol'));
   if (!symbol) return invalidSymbol();

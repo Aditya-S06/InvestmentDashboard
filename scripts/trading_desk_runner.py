@@ -32,6 +32,8 @@ from pathlib import Path
 from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from desk_process import atomic_json, redact as redact_process_secrets
+from desk_policy import USAGE_FAILURE, USAGE_FAILURE_EXIT
+from desk_report_limits import ReportTooLarge, check_json_budget
 
 import dotenv
 
@@ -77,21 +79,32 @@ class TradingAgentsGraph(_TradingAgentsGraph):
         install_safe_plan()
         install_sentiment_safety()
         restore_clients = None
+        restore_pacing = None
+        self.desk_clients = []
         if self.desk_runtime:
-            from desk_execution import install_clients
+            from desk_execution import install_clients, install_pacing
             restore_clients, self.desk_clients = install_clients(self.desk_runtime)
+            restore_pacing = install_pacing(self.desk_runtime)
         try:
             super().__init__(*args, **kwargs)
         finally:
             if restore_clients:
                 restore_clients()
+            if restore_pacing:
+                restore_pacing()
         self.memory_log = DeskMemoryLog(self.config)
         self.reflector = SafeReflector(self.reflector.quick_thinking_llm)
 
     def _memory_step(self, state):
         if self.desk_runtime:
             from desk_execution import memory_step
-            return memory_step(self, state, self.desk_runtime)
+            from desk_runtime import bounded_tool_call, DeskWorkTimeout
+            self.desk_runtime.begin_node('Memory Log')
+            try:
+                return bounded_tool_call(lambda: memory_step(self, state, self.desk_runtime),
+                                         min(25, self.desk_runtime.work_remaining()))
+            except DeskWorkTimeout:
+                return {'past_context': '', 'memory_note': 'Memory maintenance exceeded its time allowance; prior lessons unavailable for this run.'}
         return super()._memory_step(state)
 
 # Real stdout, captured before main() points sys.stdout at stderr. Only JSONL
@@ -232,13 +245,17 @@ class DeskEventHandler(BaseCallbackHandler):
     the reports / debate turns / plans the events need.
     """
 
-    def __init__(self, ticker: str) -> None:
+    def __init__(self, ticker: str, partial_path=None) -> None:
         super().__init__()
         self.ticker = ticker
         self._runs: dict[str, str] = {}  # top-level node run_id -> node name
         self._parents: dict[str, Any] = {}  # every chain run_id -> parent run_id
         self._active: set[str] = set()  # agents with an emitted, unclosed start
         self._phase: str | None = None
+        self.partial_path = partial_path
+        self.partial = {}
+        import threading
+        self.partial_lock = threading.Lock()
 
     @staticmethod
     def _is_plumbing(node_name: str) -> bool:
@@ -307,6 +324,17 @@ class DeskEventHandler(BaseCallbackHandler):
             return  # nested run or filtered start; never opened a timeline span
         agent = NODE_AGENTS.get(name, name)
         delta = outputs if isinstance(outputs, dict) else {}
+        if self.partial_path:
+            from desk_supervisor import FIELDS, NESTED
+            # Only completed node reports, never provider messages or partial
+            # model responses. Useful on failure, never a completed receipt.
+            with self.partial_lock:
+                self.partial.update({k: v for k, v in delta.items() if k in FIELDS and isinstance(v, str)})
+                for key, fields in NESTED.items():
+                    if isinstance(delta.get(key), dict):
+                        self.partial[key] = {k: v for k, v in delta[key].items()
+                                             if k in fields and isinstance(v, (str, int, float))}
+                atomic_json(self.partial_path, json.loads(redact_secrets(json.dumps(self.partial, ensure_ascii=False))))
 
         if agent in ANALYST_REPORT_KEYS:
             # Top-level analyst runs end exactly once with the filed report.
@@ -412,7 +440,7 @@ def build_config(
     from desk_checkpoint import backend_url_for
     rounds = DEPTH_ROUNDS[depth]
     config = dict(DEFAULT_CONFIG)
-    from desk_policy import config_policy
+    from desk_policy import config_policy, LEGACY_DEEP_MODEL, REALTIME_DEEP_MODEL
     config.update(config_policy(depth))
     config["llm_provider"] = "openrouter"  # native provider; reads OPENROUTER_API_KEY
     config["backend_url"] = backend_url_for(os.environ)
@@ -425,7 +453,8 @@ def build_config(
     if 2 * max_tool_rounds + 2 >= max_recur_limit:
         raise RuntimeError(
             f"max_tool_rounds={max_tool_rounds} needs max_recur_limit above {2 * max_tool_rounds + 2}")
-    config["deep_think_llm"] = require_env("DESK_DEEP_MODEL")
+    deep_model = require_env("DESK_DEEP_MODEL")
+    config["deep_think_llm"] = REALTIME_DEEP_MODEL if deep_model == LEGACY_DEEP_MODEL else deep_model
     config["quick_think_llm"] = require_env("DESK_QUICK_MODEL")
     config["max_debate_rounds"] = rounds
     config["max_risk_discuss_rounds"] = rounds
@@ -511,6 +540,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def _main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    runtime = None
 
     # Reserve real stdout for JSONL: debug pretty-print and any library chatter
     # go to stderr. Both captured pipes use UTF-8 regardless of the inherited
@@ -594,24 +624,22 @@ def _main(argv: list[str] | None = None) -> int:
         runtime = Runtime(args.depth, deadline, results_dir / f'usage-{ticker}.json', run_settings)
         desk_tool_safety.RUNTIME = runtime
         restore_data = install_data_limits(runtime)
-        handler = DeskEventHandler(ticker)
-        graph = TradingAgentsGraph(selected_analysts=analysts, debug=True, config=config, desk_runtime=runtime)
-        if args.checkpoint and not resumable:
-            graph.clear_checkpoint_on_success(ticker, args.as_of, args.asset_type)
-        # propagate() calls get_graph_args() with no callbacks; wrap the bound
-        # method so our handler rides along (same hook Tauric's CLI uses).
-        original_get_graph_args = graph.propagator.get_graph_args
-        graph.propagator.get_graph_args = lambda callbacks=None: original_get_graph_args(
-            callbacks=[handler, *(callbacks or [])]
-        )
-
+        handler = DeskEventHandler(ticker, results_dir / f'partial-{ticker}.json')
+        graph = None
         try:
+            graph = TradingAgentsGraph(selected_analysts=analysts, debug=True, config=config, desk_runtime=runtime)
+            if args.checkpoint and not resumable:
+                graph.clear_checkpoint_on_success(ticker, args.as_of, args.asset_type)
+            original_get_graph_args = graph.propagator.get_graph_args
+            graph.propagator.get_graph_args = lambda callbacks=None: original_get_graph_args(
+                callbacks=[handler, *(callbacks or [])]
+            )
             final_state, signal = graph.propagate(ticker, args.as_of, args.asset_type)
             runtime.check()  # a swallowed budget exception cannot publish success
         finally:
             restore_data()
             desk_tool_safety.RUNTIME = None
-            for client in graph.desk_clients:
+            for client in graph.desk_clients if graph else []:
                 client.close()
 
         if signal not in RATINGS_5_TIER and signal != RATING_REVIEW:
@@ -624,11 +652,20 @@ def _main(argv: list[str] | None = None) -> int:
                    # Upstream allowlist: endpoints, keys and local paths never recorded.
                    "runSettings": {**graph.run_settings(), **run_settings}}
         payload['finalState']['desk_usage'] = runtime.summary()
+        try:
+            check_json_budget(payload)
+        except ReportTooLarge as failure:
+            runtime.stop(str(failure))
         atomic_json(out_path, json.loads(redact_secrets(json.dumps(payload, ensure_ascii=False, default=str))))
 
         emit({"event": "done", "ticker": ticker})
         return 0
     except Exception as exc:  # noqa: BLE001 — every failure must surface as an event
+        from desk_runtime import DeskLimitError
+        if ((runtime is not None and runtime.stopped == USAGE_FAILURE)
+                or (isinstance(exc, DeskLimitError) and str(exc) == USAGE_FAILURE)):
+            emit({"event": "error", "message": USAGE_FAILURE})
+            return USAGE_FAILURE_EXIT
         traceback.print_exc(file=sys.stderr)
         emit({"event": "error", "message": redact_secrets(str(exc))})
         return 1

@@ -16,10 +16,11 @@ import sys
 import threading
 import time
 
-from desk_process import Lock, WindowsJob, atomic_json, graph_env, redact, safe_path
+from desk_process import Lock, WindowsJob, atomic_json, graph_env, redact, safe_path, usage_lock
+from desk_report_limits import REPORT_BYTES, SNAPSHOT_BYTES, REPORT_LIMIT_MESSAGE, ReportTooLarge, check_json_budget, read_bounded_json, bound_results
 
 TERMINAL = ('completed', 'review', 'failed', 'cancelled')
-from desk_policy import BUDGETS
+from desk_policy import BUDGETS, USAGE_FAILURE, USAGE_FAILURE_EXIT, public_failure
 INTERRUPTED = 'Desk supervisor interrupted; no automatic replay. Re-run with fresh authentication. Checkpoint resumability is not verified.'
 FIELDS = ('company_of_interest', 'trade_date', 'asset_type', 'final_rating', 'memory_note',
           'market_report', 'sentiment_report', 'news_report', 'fundamentals_report', 'investment_plan',
@@ -43,20 +44,25 @@ def now():
 
 
 def read(path):
-    with safe_path(path).open(encoding='utf-8') as stream:
-        return json.load(stream)
+    return read_bounded_json(safe_path(path), SNAPSHOT_BYTES if path.name == 'state.json' else REPORT_BYTES)
+
+
+def validate_tickers(tickers):
+    if not isinstance(tickers, list) or not 1 <= len(tickers) <= 3:
+        raise ValueError('Invalid ticker list')
+    for ticker in tickers:
+        if (not isinstance(ticker, str) or not re.fullmatch(r'[A-Z0-9.^][A-Z0-9._^=+\-]{0,9}', ticker)
+                or ticker.endswith('.') or re.match(r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)', ticker)):
+            raise ValueError('Invalid ticker')
 
 
 def manifest_at(directory):
     m = read(directory / 'manifest.json')
     if (not isinstance(m, dict) or m.get('version') != 1 or not re.fullmatch(r'[a-f0-9]{32}', m.get('jobId', ''))
             or m.get('id') != directory.name or m.get('userId') != directory.parent.name
-            or m.get('depth') not in BUDGETS or not 1 <= len(m.get('tickers', [])) <= 3):
+            or m.get('depth') not in BUDGETS):
         raise ValueError('Invalid Desk manifest')
-    for ticker in m['tickers']:
-        if (not re.fullmatch(r'[A-Z0-9.^][A-Z0-9._^=+\-]{0,9}', ticker) or ticker.endswith('.')
-                or re.match(r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)', ticker)):
-            raise ValueError('Invalid ticker')
+    validate_tickers(m.get('tickers'))
     datetime.strptime(m['asOf'], '%Y-%m-%d')
     if datetime.fromisoformat(m['createdAt'].replace('Z', '+00:00')).tzinfo is None:
         raise ValueError('Invalid launch timestamp')
@@ -75,7 +81,7 @@ def empty(m):
 
 def valid_result(row, ticker):
     if (not isinstance(row, dict) or row.get('ticker') != ticker or
-            row.get('status') not in ('queued', 'running', 'completed', 'review', 'failed', 'cancelled', 'skipped')):
+            row.get('status') not in ('queued', 'running', 'completed', 'review', 'failed', 'cancelled', 'skipped', 'unavailable')):
         return False
     if row['status'] not in ('completed', 'review'):
         return True
@@ -117,11 +123,17 @@ def state_at(directory, m):
                 or len(s['results']) != len(m['tickers'])
                 or not all(valid_result(r, t) for r, t in zip(s['results'], m['tickers']))
                 or (s['status'] in ('completed', 'review') and
-                    not all(r['status'] in ('completed', 'review') for r in s['results']))):
+                    not all(r['status'] in ('completed', 'review', 'unavailable') for r in s['results']))):
             raise ValueError('Invalid state')
         # Also cover death between receipt replacement and state replacement.
         recover_receipts(directory, m, s)
         attach_usage(directory, s)
+        bound_results(s)
+        return s
+    except ReportTooLarge:
+        s = empty(m)
+        recover_receipts(directory, m, s)
+        stop_state(s, 'failed', REPORT_LIMIT_MESSAGE)
         return s
     except (OSError, ValueError, KeyError, TypeError):
         s = empty(m)
@@ -134,18 +146,19 @@ def state_at(directory, m):
 
 def save(directory, s):
     attach_usage(directory, s)
+    bound_results(s)
     s['revision'] = max(s['revision'] + 1, time.time_ns() // 1_000_000)
+    check_json_budget(s, SNAPSHOT_BYTES)
     atomic_json(directory / 'state.json', s)
 
 
-def curate_usage(value):
+def curate_usage(value, finished_at=None, terminal=False):
     from desk_runtime import number
     if not isinstance(value, dict):
         return None
     result = {k: number(value.get(k)) for k in
               ('policy_version', 'budget_usd', 'spent_usd', 'reserved_usd')}
-    reason = value.get('stop_reason')
-    result['stop_reason'] = reason[:160] if isinstance(reason, str) else None
+    result['stop_reason'] = public_failure(value.get('stop_reason'))
     for group, text_fields, numeric_fields in (
         ('attempts', ('tier', 'node', 'status'), ('reserved_usd', 'elapsed_ms', 'input_tokens',
           'output_tokens', 'reasoning_tokens', 'cached_tokens', 'cost_usd')),
@@ -158,6 +171,18 @@ def curate_usage(value):
                 continue
             clean = {k: row[k][:100] for k in text_fields if isinstance(row.get(k), str)}
             clean.update({k: number(row.get(k)) for k in numeric_fields})
+            if row.get('status') == 'pending':
+                clean['elapsed_ms'] = None
+                if terminal:
+                    clean['status'] = 'interrupted'
+                    started = number(row.get('started_at'))
+                    if started is not None and finished_at is not None:
+                        clean['elapsed_ms'] = round(max(0, finished_at - started) * 1000)
+                if group == 'attempts':
+                    # A killed process cannot confirm tokens or charges. Keep
+                    # its reservation, including for old snapshots with zeros.
+                    for key in ('input_tokens', 'output_tokens', 'reasoning_tokens', 'cached_tokens', 'cost_usd'):
+                        clean[key] = None
             if group == 'tools':
                 clean['cached'] = row.get('cached') is True
             result[group].append(clean)
@@ -167,17 +192,40 @@ def curate_usage(value):
 def attach_usage(directory, state):
     # Small numeric-only snapshots survive timeout, cancellation and app restart.
     for row in state['results']:
+        if row.get('status') in ('failed', 'cancelled'):
+            try:
+                partial = read(directory / f'partial-{row["ticker"]}.json')
+                clean = {k: v for k, v in partial.items() if k in FIELDS and isinstance(v, str)}
+                for key, fields in NESTED.items():
+                    if isinstance(partial.get(key), dict):
+                        clean[key] = {k: v for k, v in partial[key].items() if k in fields and isinstance(v, (str, int, float))}
+                row['finalState'] = {**clean, **(row.get('finalState') or {})}
+            except ReportTooLarge:
+                row['error'] = REPORT_LIMIT_MESSAGE
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
         try:
             path = safe_path(directory / f'usage-{row["ticker"]}.json')
             if not path.is_file():
                 continue
-            value = read(path)
-            usage = curate_usage(value.get('desk_usage'))
+            with usage_lock(path):
+                value = read(path)
+                modified = path.stat().st_mtime_ns
+            finished_at = None
+            if isinstance(row.get('finishedAt'), str):
+                try:
+                    finished_at = datetime.fromisoformat(row['finishedAt'].replace('Z', '+00:00')).timestamp()
+                except ValueError:
+                    pass
+            usage = curate_usage(value.get('desk_usage'), finished_at,
+                                 row.get('status') in (*TERMINAL, 'skipped'))
             if usage:
+                if not usage.get('stop_reason'):
+                    usage['stop_reason'] = public_failure(row.get('error'))
                 row['finalState'] = {**(row.get('finalState') or {}), 'desk_usage': usage,
                                     'run_settings': {**((row.get('finalState') or {}).get('run_settings') or {}),
                                         **curate_run_settings(value.get('run_settings'))}}
-                state['revision'] = max(state['revision'], path.stat().st_mtime_ns // 1_000_000)
+                state['revision'] = max(state['revision'], modified // 1_000_000)
         except (OSError, ValueError, TypeError, AttributeError):
             pass
 
@@ -210,6 +258,32 @@ class StateWatch:
             self.state = state_at(self.directory, self.manifest)
             self.stamp = stamp
         return self.state
+
+
+class ExecutionWatch:
+    """Cached numeric-only request deadline; no repeated full report reads."""
+    def __init__(self, directory, ticker):
+        self.path = safe_path(directory / f'usage-{ticker}.json')
+        self.stamp, self.deadline, self.reason = None, None, None
+
+    def expired(self):
+        from desk_runtime import number
+        try:
+            stat = self.path.stat()
+            stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            # A completion can already own the lock while its old pending
+            # snapshot is still visible. Recheck under lock before killing it.
+            if stamp != self.stamp or (self.deadline is not None and time.time() >= self.deadline):
+                with usage_lock(self.path, wait=0):
+                    value = read(self.path).get('watchdog') or {}
+                    self.deadline = number(value.get('at'))
+                    self.reason = public_failure(value.get('reason'))
+                    self.stamp = stamp
+                    if self.deadline is not None and self.reason and time.time() >= self.deadline:
+                        return self.reason
+        except (OSError, ValueError, AttributeError, TypeError):
+            pass  # the immutable ticker deadline still applies
+        return None
 
 
 def stop_state(s, status, message):
@@ -250,6 +324,7 @@ def control(directory, cancel=False):
                 # missing launch settings can never authorize another graph.
                 recovery = dict(id=previous['id'], userId=previous['userId'], jobId=previous['jobId'],
                                 tickers=[r['ticker'] for r in previous['results']])
+                validate_tickers(recovery['tickers'])
                 s = state_at(directory, recovery)
                 if s['status'] in TERMINAL and s['revision'] > 0:
                     return s
@@ -394,6 +469,7 @@ def supervise(directory, *, graph_script=None, budget=None):
                     child.stdin.write(b'start\n')
                     child.stdin.flush()
                     watch = StateWatch(directory, m, s)
+                    execution_watch = ExecutionWatch(directory, ticker)
                 reason = None
                 while True:
                     with Lock(directory / 'control.lock'):
@@ -407,9 +483,14 @@ def supervise(directory, *, graph_script=None, budget=None):
                         if m['checkpoint']:
                             reason += ' Checkpoint enabled; resumability must be verified before a fresh authenticated re-run.'
                         break
+                    elapsed_failure = execution_watch.expired()
+                    if elapsed_failure:
+                        reason = elapsed_failure
+                        break
                     if exit_file.exists():
-                        if read(exit_file).get('code') != 0:
-                            reason = 'Desk graph exited unsuccessfully'
+                        code = read(exit_file).get('code')
+                        if code != 0:
+                            reason = USAGE_FAILURE if code == USAGE_FAILURE_EXIT else 'Desk graph exited unsuccessfully'
                         break
                     if child.poll() is not None:
                         reason = 'Desk graph exited before recording its result'
@@ -423,6 +504,12 @@ def supervise(directory, *, graph_script=None, budget=None):
                     reason = 'Desk graph output did not close'
                 if errors:
                     reason = reason or errors[0]
+                if reason == 'Desk graph exited unsuccessfully':
+                    try:
+                        recorded = read(directory / f'usage-{ticker}.json')['desk_usage']['stop_reason']
+                        reason = public_failure(recorded) or reason
+                    except (OSError, ValueError, TypeError, KeyError):
+                        pass
                 with Lock(directory / 'control.lock'):
                     s = state_at(directory, m)
                     if s['status'] in TERMINAL or (directory / 'cancel.json').exists():
@@ -442,12 +529,12 @@ def supervise(directory, *, graph_script=None, budget=None):
                     save(directory, s)
                     if s['status'] in TERMINAL:
                         return
-            except Exception:
+            except Exception as failure:
                 # Diagnostics deliberately omit raw exceptions/argv/environments.
                 with Lock(directory / 'control.lock'):
                     s = state_at(directory, m)
                     if s['status'] not in TERMINAL:
-                        stop_state(s, 'failed', 'Desk graph could not start or produced a missing, corrupt or mismatched result')
+                        stop_state(s, 'failed', REPORT_LIMIT_MESSAGE if isinstance(failure, ReportTooLarge) else 'Desk graph could not start or produced a missing, corrupt or mismatched result')
                         save(directory, s)
                 return
             finally:

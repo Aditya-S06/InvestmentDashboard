@@ -5,6 +5,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { deskCursorScope, followDeskJsonl, validateDeskCursor } from './stream-file';
 import { parseDeskCursor } from './stream-protocol';
+import { DESK_STREAM_LIMITS } from './stream-admission';
 
 const mocks = vi.hoisted(() => ({ auth: vi.fn(), find: vi.fn(), finalize: vi.fn(), reap: vi.fn(), cancel: vi.fn(), spawn: vi.fn() }));
 vi.mock('@/lib/desk/access', () => ({ requireDeskAccess: mocks.auth }));
@@ -106,6 +107,97 @@ describe('file-backed Desk replay', () => {
 });
 
 describe('authenticated SSE route', () => {
+  it('rejects excess per-run streams before cursor reads, replay or reconciliation', async () => {
+    const first = await get(); const second = await get();
+    try {
+      const read = vi.spyOn(fs, 'readSync');
+      const denied = await get(request('?after=invalid'));
+      expect(denied.status).toBe(429);
+      expect(denied.headers.get('Retry-After')).toBe('3');
+      expect(denied.headers.get('Cache-Control')).toBe('no-store');
+      expect(read).not.toHaveBeenCalled();
+      expect(mocks.finalize).not.toHaveBeenCalled();
+      await first.body!.cancel();
+      const next = await get();
+      expect(next.status).toBe(200);
+      await next.body!.cancel();
+    } finally { await first.body!.cancel(); await second.body!.cancel(); }
+  });
+
+  it('caps users across runs and shared capacity across users', async () => {
+    const responses: Response[] = [];
+    const open = async (userId: string, id: string) => {
+      run = { userId, id, status: 'running' };
+      mocks.auth.mockResolvedValue({ userId });
+      return GET(request(), { params: Promise.resolve({ id }) });
+    };
+    try {
+      for (let i = 0; i < DESK_STREAM_LIMITS.perUser; i++) responses.push(await open('user-one', `run-${i}`));
+      expect((await open('user-one', 'extra')).status).toBe(429);
+      for (let i = responses.length; i < DESK_STREAM_LIMITS.total; i++) responses.push(await open(`user-${i}`, 'run-one'));
+      expect(responses.every(response => response.status === 200)).toBe(true);
+      const denied = await open('another-user', 'run-one');
+      expect(denied.status).toBe(503);
+      expect(denied.headers.get('Retry-After')).toBe('3');
+      expect(mocks.finalize).not.toHaveBeenCalled();
+    } finally { await Promise.all(responses.map(response => response.body!.cancel())); }
+  });
+
+  it.each([false, true])('deadline closes a slow stream (read started=%s) without cancelling research', async started => {
+    vi.useFakeTimers();
+    run.status = 'running';
+    fs.writeFileSync(file, line({ event: 'memo', text: 'saved replay' }));
+    const response = await get(); const reader = response.body!.getReader();
+    if (started) expect((await reader.read()).done).toBe(false);
+    await vi.advanceTimersByTimeAsync(DESK_STREAM_LIMITS.lifetimeMs);
+    const control = new TextDecoder().decode((await reader.read()).value);
+    expect(control).toContain('event: desk_reconnect');
+    expect(control).not.toContain('id:');
+    expect((await reader.read()).done).toBe(true);
+    const next = await get(); const another = await get();
+    expect(next.status).toBe(200); expect(another.status).toBe(200);
+    await next.body!.cancel(); await another.body!.cancel();
+    expect(mocks.cancel).not.toHaveBeenCalled(); expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('holds admission until in-flight status work unwinds after disconnect', async () => {
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    mocks.finalize.mockImplementation(() => gate);
+    const abort = new AbortController();
+    const first = await get(request('', undefined, abort.signal));
+    const reader = first.body!.getReader(); const reading = reader.read();
+    await vi.waitFor(() => expect(mocks.finalize).toHaveBeenCalledOnce());
+    const second = await get();
+    abort.abort();
+    expect((await get()).status).toBe(429);
+    finish();
+    expect((await reading).done).toBe(true);
+    await reader.cancel();
+    // Wait for the aborted generator's finally/return cleanup, not just the HTTP body.
+    await vi.waitFor(async () => {
+      const next = await get();
+      expect(next.status).toBe(200);
+      await next.body!.cancel();
+    });
+    await second.body!.cancel();
+    expect(mocks.cancel).not.toHaveBeenCalled();
+  });
+
+  it('recovers from stream errors and an already-aborted request exactly once', async () => {
+    mocks.finalize.mockRejectedValueOnce(new Error('synthetic reconciliation failure'));
+    const failed = await get();
+    await expect(failed.text()).rejects.toThrow('synthetic reconciliation failure');
+    const abort = new AbortController(); abort.abort();
+    const aborted = await get(request('', undefined, abort.signal));
+    await aborted.body!.cancel();
+    const first = await get(); const second = await get();
+    expect(first.status).toBe(200); expect(second.status).toBe(200);
+    expect((await get()).status).toBe(429);
+    await first.body!.cancel(); await second.body!.cancel();
+  });
+
   it.each(['body', 'request'])('does not read an unread replay; a slow %s consumer abort releases the file', async kind => {
     fs.writeFileSync(file, Buffer.concat(Array.from({ length: 10_000 }, (_, i) => line({ event: 'memo', text: `東京-${i}` }))));
     const read = vi.spyOn(fs, 'readSync'); const close = vi.spyOn(fs, 'closeSync');

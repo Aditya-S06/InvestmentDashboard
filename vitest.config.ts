@@ -15,6 +15,7 @@ export default defineConfig({
   },
   test: {
     environment: 'node',
+    setupFiles: ['./test/setup-rate-limits.ts'],
     include: ['lib/**/*.test.ts', 'test/**/*.test.ts'],
   },
 });

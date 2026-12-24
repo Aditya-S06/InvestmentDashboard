@@ -9,58 +9,62 @@ export interface TickerData {
   volume: number;
   avgVolume: number;
   marketCap: number;
-  beta: number;
-  debtToEquity: number;
-  trailingPE: number;
-  forwardPE: number;
+  beta: number | null;
+  debtToEquity: number | null;
+  trailingPE: number | null;
+  forwardPE: number | null;
   dividendYield: number;
   fiftyTwoWeekHigh: number;
   fiftyTwoWeekLow: number;
   sector: string;
   industry: string;
   currency: string;
-  change: number;
-  changePercent: number;
+  change: number | null;
+  changePercent: number | null;
+  /** When the quote was made (ISO), not when it was fetched. */
+  asOf?: string | null;
   error?: string;
 }
 
+/** Null scores mean the inputs were missing. Never render them as neutral. */
 export interface SentimentData {
-  score: number;
+  score: number | null;
   label: string;
   components: {
     momentum: number;
     volumeChange: number;
     volatility: number;
-    newsSentiment: number;
+    newsSentiment: number | null;
   };
 }
 
 export interface RiskData {
-  score: number;
+  score: number | null;
   components: {
-    beta: number;
-    betaScore: number;
-    ivRank: number;
-    debtToEquity: number;
-    deScore: number;
+    beta: number | null;
+    betaScore: number | null;
+    /** Rank of 20-day realized volatility within a year. Not implied volatility. */
+    volRank: number | null;
+    debtToEquity: number | null;
+    deScore: number | null;
   };
 }
 
 export interface TechnicalData {
-  rsi: number;
-  macd: number;
-  macdSignal: number;
-  macdHist: number;
+  rsi: number | null;
+  macd: number | null;
+  macdSignal: number | null;
+  macdHist: number | null;
   macdHistory: { value: number }[];
   signals: { type: string; message: string }[];
 }
 
 export interface PositionData {
-  kellyPercent: number;
-  suggestedPercent: number;
-  winRate: number;
-  avgWin: number;
-  avgLoss: number;
+  kellyPercent: number | null;
+  suggestedPercent: number | null;
+  winRate: number | null;
+  avgWin: number | null;
+  avgLoss: number | null;
 }
 
 export interface NewsItem {
@@ -98,7 +102,7 @@ export interface MacroData {
   vix: { value: number; change: number };
   sp500: { value: number; change: number };
   treasury10y: { value: number; change: number };
-  fedFunds: { value: number; label: string };
+  treasury3m?: { value: number; change: number };
   marketStatus: string;
 }
 
@@ -197,8 +201,10 @@ export interface TickerCardData {
   symbol: string;
   name: string;
   price: number;
-  change: number;
-  changePercent: number;
+  change: number | null;
+  changePercent: number | null;
+  asOf?: string | null;
+  error?: string;
   sentiment?: SentimentData;
   risk?: RiskData;
   isWatchlisted?: boolean;

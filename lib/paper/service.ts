@@ -7,12 +7,15 @@ import {
   assertRiskWithinLimit,
   calculateRMultiple,
   calculateTradeRisk,
-  positiveDecimal,
-  toDecimal,
+  positiveInputDecimal,
+  inputDecimal,
 } from './math';
 import { calculateHistoricalExcursion } from './market';
 import { PaperApiError } from './http';
 import type { FillSide, FillType } from './types';
+import { retryPaperConflict } from './transaction';
+import { assertPaperTradeBudget, readPaperTradeForDisplay, readPaperTradeInTransaction, financialTradeSelect, readFinancialTrade, readPaperTradeDisplayInTransaction } from './read-trade';
+import { assertPaperJsonDepth } from './limits';
 
 const DEFAULT_EQUITY = new Prisma.Decimal(100000);
 
@@ -31,7 +34,7 @@ export async function updatePaperAccount(
   const currency = input.currency == null ? undefined : String(input.currency).trim().toUpperCase();
   if (currency && currency !== 'USD') throw new PaperApiError('Paper accounts support USD only');
   const requestedEquity =
-    input.startingEquity == null ? undefined : positiveDecimal(input.startingEquity as string, 'startingEquity');
+    input.startingEquity == null ? undefined : positiveInputDecimal(input.startingEquity as string, 'startingEquity');
   if (requestedEquity?.gt(1_000_000_000)) throw new PaperApiError('startingEquity is too large');
 
   return prisma.$transaction(async (tx) => {
@@ -60,7 +63,7 @@ export async function resetPaperAccount(userId: string, startingEquityValue?: un
   const startingEquity =
     startingEquityValue == null
       ? undefined
-      : positiveDecimal(startingEquityValue as string, 'startingEquity');
+      : positiveInputDecimal(startingEquityValue as string, 'startingEquity');
   if (startingEquity?.gt(1_000_000_000)) throw new PaperApiError('startingEquity is too large');
 
   return prisma.$transaction(async (tx) => {
@@ -80,7 +83,7 @@ export async function resetPaperAccount(userId: string, startingEquityValue?: un
   });
 }
 
-async function bookEquity(
+export async function bookEquity(
   tx: Prisma.TransactionClient,
   userId: string,
   account: { id: string; cash: Prisma.Decimal },
@@ -120,34 +123,31 @@ export interface ExecuteFillInput {
 }
 
 export async function executePaperFill(userId: string, tradeId: string, input: ExecuteFillInput) {
-  const qty = positiveDecimal(input.qty as string, 'qty');
-  const price = positiveDecimal(input.price as string, 'price');
-  const fee = input.fee == null ? new Prisma.Decimal(0) : toDecimal(input.fee as string, 'fee');
+  const qty = positiveInputDecimal(input.qty as string, 'qty', 6);
+  const price = positiveInputDecimal(input.price as string, 'price');
+  const fee = input.fee == null ? new Prisma.Decimal(0) : inputDecimal(input.fee as string, 'fee');
   const filledAt = input.filledAt ?? new Date();
   if (fee.lt(0)) throw new PaperApiError('fee cannot be negative');
   if (filledAt.getTime() > Date.now() + 60_000) throw new PaperApiError('filledAt cannot be in the future');
 
-  return prisma.$transaction(
+  return retryPaperConflict(() => prisma.$transaction(
     async (tx) => {
+      const opening = input.type === 'ENTRY' || input.type === 'ADD';
+      if (opening && !await assertPaperTradeBudget(tx, userId, tradeId)) throw new PaperApiError('Trade not found', 404);
       const trade = await tx.paperTrade.findFirst({
         where: { id: tradeId, userId },
-        include: {
-          account: true,
-          fills: { orderBy: [{ filledAt: 'asc' }, { createdAt: 'asc' }] },
-        },
+        select: { ...financialTradeSelect, account: true, ...(opening ? { thesis: true, invalidation: true } : {}) },
       });
       if (!trade) throw new PaperApiError('Trade not found', 404);
-      if (!trade.thesis.trim() || !trade.invalidation.trim() || !trade.stop) {
+      assertPaperJsonDepth(trade);
+      if (opening && (!trade.thesis?.trim() || !trade.invalidation?.trim() || !trade.stop)) {
         throw new PaperApiError('Thesis, invalidation, and stop are required before opening');
       }
-      const latestFill = trade.fills.at(-1);
-      if (latestFill && filledAt < latestFill.filledAt) {
+      if (trade.historyLastAt && filledAt < trade.historyLastAt) {
         throw new PaperApiError('Fills must be recorded in chronological order');
       }
 
-      const closedQty = trade.fills
-        .filter((fill) => fill.type === 'REDUCE' || fill.type === 'EXIT')
-        .reduce((sum, fill) => sum.plus(fill.qty), new Prisma.Decimal(0));
+      const closedQty = trade.historyClosedQty;
       const result = applyFill(
         {
           side: trade.side,
@@ -163,7 +163,6 @@ export async function executePaperFill(userId: string, tradeId: string, input: E
         { side: input.side, type: input.type, qty, price, fee },
       );
 
-      const opening = input.type === 'ENTRY' || input.type === 'ADD';
       if (opening) {
         if (!result.avgEntry) throw new PaperApiError('Average entry could not be calculated');
         const equity = await bookEquity(tx, userId, trade.account);
@@ -201,7 +200,8 @@ export async function executePaperFill(userId: string, tradeId: string, input: E
         data: { cash: result.cash },
       });
       await tx.paperTrade.update({
-        where: { id: trade.id },
+        select: { id: true },
+        where: { id: trade.id, userId },
         data: {
           qty: result.qty,
           avgEntry: result.avgEntry,
@@ -214,37 +214,25 @@ export async function executePaperFill(userId: string, tradeId: string, input: E
           fees: result.fees,
         },
       });
-
-      return tx.paperTrade.findFirstOrThrow({
-        where: { id: trade.id, userId },
-        include: { fills: { orderBy: [{ filledAt: 'asc' }, { createdAt: 'asc' }] } },
-      });
+      if (!opening) {
+        const updated = await readFinancialTrade(tx, userId, tradeId);
+        if (!updated) throw new PaperApiError('Trade not found', 404);
+        return { ...updated, detailUnavailable: true };
+      }
+      const updated = await readPaperTradeInTransaction(tx, userId, tradeId);
+      if (!updated) throw new PaperApiError('Trade not found', 404);
+      return updated;
     },
-    { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
-  );
-}
-
-function maximumOpenQuantity(
-  fills: Array<{ type: string; qty: Prisma.Decimal }>,
-): Prisma.Decimal {
-  let current = new Prisma.Decimal(0);
-  let maximum = new Prisma.Decimal(0);
-  for (const fill of fills) {
-    current =
-      fill.type === 'ENTRY' || fill.type === 'ADD' ? current.plus(fill.qty) : current.minus(fill.qty);
-    if (current.gt(maximum)) maximum = current;
-  }
-  return maximum;
+    { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 10_000 },
+  ));
 }
 
 export async function updateTradeExcursion(userId: string, tradeId: string) {
-  const trade = await prisma.paperTrade.findFirst({
-    where: { id: tradeId, userId, status: 'CLOSED' },
-    include: { fills: { orderBy: [{ filledAt: 'asc' }, { createdAt: 'asc' }] } },
-  });
+  const trade = await readPaperTradeForDisplay(userId, tradeId);
+  if (trade && trade.status !== 'CLOSED') return null;
   if (!trade?.avgEntry || !trade.openedAt || !trade.closedAt) return trade;
 
-  const maxQty = maximumOpenQuantity(trade.fills);
+  const maxQty = trade.historyMaxQty;
   if (!maxQty.gt(0)) return trade;
   const excursion = await calculateHistoricalExcursion({
     symbol: trade.symbol,
@@ -256,17 +244,14 @@ export async function updateTradeExcursion(userId: string, tradeId: string) {
     realizedPnl: trade.realizedPnl,
   });
   if (!excursion) return trade;
+  if ('unavailableReason' in excursion) return { ...trade, excursionUnavailableReason: excursion.unavailableReason };
 
-  await prisma.paperTrade.updateMany({
-    where: { id: trade.id, userId, status: 'CLOSED' },
-    data: {
-      mfe: excursion.mfe,
-      mae: excursion.mae,
-      exitEfficiency: excursion.exitEfficiency,
-    },
-  });
-  return prisma.paperTrade.findFirst({
-    where: { id: trade.id, userId },
-    include: { fills: { orderBy: [{ filledAt: 'asc' }, { createdAt: 'asc' }] } },
-  });
+  return retryPaperConflict(() => prisma.$transaction(async tx => {
+    if (!await readFinancialTrade(tx, userId, trade.id)) return null;
+    await tx.paperTrade.updateMany({
+      where: { id: trade.id, userId, status: 'CLOSED' },
+      data: { mfe: excursion.mfe, mae: excursion.mae, exitEfficiency: excursion.exitEfficiency },
+    });
+    return readPaperTradeDisplayInTransaction(tx, userId, trade.id);
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 10000 }));
 }

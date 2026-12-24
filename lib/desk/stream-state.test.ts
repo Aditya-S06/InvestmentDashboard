@@ -6,6 +6,17 @@ const snapshot = (status = 'running', activeTicker: string | null = 'AAPL') => (
 const event = (name: string, data: Record<string, unknown>) => ({ id: 'test-only', name, data });
 
 describe('display progress versus ordered replay', () => {
+  it('retains the latest complete memo per agent and ticker without duplicating debate history', () => {
+    let live = reduceDeskStream(emptyDeskLiveState(), event('desk_memo', { ticker: 'AAPL', agent: 'market', text: 'Market evidence' }), tickers);
+    live = reduceDeskStream(live, event('desk_debate', { ticker: 'AAPL', side: 'bull', round: 1, text: 'Round one' }), tickers);
+    live = reduceDeskStream(live, event('desk_debate', { ticker: 'AAPL', side: 'bull', round: 2, text: 'Round two' }), tickers);
+    live = reduceDeskStream(live, event('desk_memo', { ticker: 'MSFT', agent: 'market', text: 'Other ticker' }), tickers);
+    expect(live.tickers.AAPL.memos).toEqual({ market: 'Market evidence', bull: 'Round two' });
+    expect(live.tickers.MSFT.memos).toEqual({ market: 'Other ticker' });
+    const memos = live.tickers.MSFT.memos;
+    live = reduceDeskStream(live, event('desk_agent', { agent: 'news', status: 'start' }), tickers);
+    expect(live.tickers.MSFT.memos).toBe(memos);
+  });
   it('shows startup pending, then MSFT pending before its first event without moving memo attribution', () => {
     let live = emptyDeskLiveState();
     expect(deskDisplayedProgress(snapshot('queued', null), live, 'queued')).toMatchObject({

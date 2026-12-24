@@ -4,7 +4,7 @@ import threading
 import time
 from types import SimpleNamespace
 
-from desk_runtime import MEMORY, transport
+from desk_runtime import MEMORY, NODE, transport
 
 
 def install_clients(runtime):
@@ -41,7 +41,8 @@ def install_clients(runtime):
     def create(config, tier, **extra):
         client = httpx.Client(transport=transport(runtime, tier))
         clients.append(client)
-        return original(config, tier, **extra, http_client=client)
+        # A resumed sidecar must never re-enable hidden SDK retries.
+        return original({**config, 'llm_max_retries': 0}, tier, **extra, http_client=client)
 
     graph_module.create_tier_client = create
 
@@ -49,6 +50,48 @@ def install_clients(runtime):
         graph_module.create_tier_client = original
         OPENAI_COMPATIBLE_PROVIDERS['openrouter'] = spec
     return restore, clients
+
+
+def install_pacing(runtime):
+    """Pinned factory adapter; upstream files and topology remain unchanged."""
+    import tradingagents.graph.setup as setup
+    from langchain_core.messages import HumanMessage, ToolMessage
+    from tradingagents.agents.analysts.turn import WRAP_UP
+    from desk_policy import NODE_PHASE, TOOL_SECONDS
+    factories = {
+        'create_market_analyst': 'Market Analyst', 'create_news_analyst': 'News Analyst',
+        'create_fundamentals_analyst': 'Fundamentals Analyst', 'create_sentiment_analyst': 'Sentiment Analyst',
+        'create_bull_researcher': 'Bull Researcher', 'create_bear_researcher': 'Bear Researcher',
+        'create_research_manager': 'Research Manager', 'create_trader': 'Trader',
+        'create_aggressive_debator': 'Aggressive Analyst', 'create_conservative_debator': 'Conservative Analyst',
+        'create_neutral_debator': 'Neutral Analyst', 'create_portfolio_manager': 'Portfolio Manager',
+    }
+    originals = {key: getattr(setup, key) for key in factories}
+    for key, name in factories.items():
+        def factory(*args, _original=originals[key], _name=name, **kwargs):
+            agent = _original(*args, **kwargs)
+            def paced(state):
+                token = NODE.set(_name)
+                runtime.begin_node(_name)
+                try:
+                    runtime.check()
+                    # Reserve a final writing turn instead of starting another
+                    # gather -> tools -> report cycle that cannot fit.
+                    if NODE_PHASE[_name] == 'analysts' and _name != 'Sentiment Analyst':
+                        messages = state.get('messages', [])
+                        if any(isinstance(message, ToolMessage) for message in messages) and runtime.work_remaining() < 2 * runtime.request_seconds('quick') + TOOL_SECONDS[runtime.depth]:
+                            state = {**state, 'messages': [*messages, HumanMessage(WRAP_UP)]}
+                    result = agent(state)
+                    runtime.check()  # swallowed structured-output failures stay fatal
+                    return result
+                finally:
+                    NODE.reset(token)
+            return paced
+        setattr(setup, key, factory)
+    def restore():
+        for key, original in originals.items():
+            setattr(setup, key, original)
+    return restore
 
 
 def memory_step(graph, state, runtime):
@@ -100,7 +143,7 @@ def install_data_limits(runtime):
         original = cls.request
         def bounded(self, *args, _original=original, **kwargs):
             runtime.check()
-            seconds = max(.1, min(20., runtime.remaining()))
+            seconds = max(.1, min(20., runtime.work_remaining()))
             if MEMORY.get():
                 seconds = max(.1, min(seconds, runtime.memory_deadline - time.monotonic()))
             old = kwargs.get('timeout')

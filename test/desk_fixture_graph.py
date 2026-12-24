@@ -39,16 +39,34 @@ memo = (json.dumps({'event': 'memo', 'agent': 'market', 'text': args.ticker + ' 
 split = memo.index('é'.encode('utf-8')) + 1
 sys.stdout.buffer.write(memo[:split]); sys.stdout.buffer.flush()
 sys.stdout.buffer.write(memo[split:]); sys.stdout.buffer.flush()
-if mode in ('stall', 'wait') or wait:
+if mode == 'deadline_stall':
+    atomic_json(directory / f'usage-{args.ticker}.json', {'desk_usage': {'attempts': [], 'tools': []},
+        'watchdog': {'at': time.time() + .3, 'reason': 'Market Analyst model elapsed deadline reached; research incomplete'}})
+    atomic_json(directory / f'partial-{args.ticker}.json', {'news_report': 'completed news evidence'})
+if mode in ('stall', 'wait', 'deadline_stall') or wait:
     heartbeat = directory / f'heartbeat-{args.ticker}'
     subprocess.Popen([sys.executable, '-c',
                       'import pathlib,sys,time\np=pathlib.Path(sys.argv[1])\nwhile True:\n p.write_text(str(time.time()))\n time.sleep(.05)',
                       str(heartbeat)], env=runtime_env(), stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    while mode == 'stall' or not (directory / f'release-{args.ticker}').exists():
+    while mode in ('stall', 'deadline_stall') or not (directory / f'release-{args.ticker}').exists():
         time.sleep(.03)
 if mode == 'crash':
     os._exit(2)
+if mode == 'usage_failure':
+    from desk_policy import USAGE_FAILURE_EXIT
+    sys.exit(USAGE_FAILURE_EXIT)
+if mode == 'usage_burst':
+    from concurrent.futures import ThreadPoolExecutor
+    from desk_runtime import Runtime
+    runtime = Runtime(args.depth, time.time() + 300, directory / f'usage-{args.ticker}.json')
+    with ThreadPoolExecutor(6) as pool:
+        list(pool.map(lambda i: runtime.tool('fixture', str, (i,), {}), range(36)))
+if mode == 'budget_failure':
+    atomic_json(directory / f'usage-{args.ticker}.json', {'desk_usage': {
+        'stop_reason': 'Model output truncated; research incomplete', 'attempts': [], 'tools': []}})
+    atomic_json(directory / f'partial-{args.ticker}.json', {'news_report': 'completed news evidence', 'messages': 'PRIVATE_FIELD'})
+    sys.exit(1)
 if mode == 'missing':
     sys.exit(0)
 if mode == 'corrupt':

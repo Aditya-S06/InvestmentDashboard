@@ -1,12 +1,15 @@
 'use client';
 
 import { apiFetch } from '@/lib/http/api-fetch';
+import { useHistoricalChart } from '@/lib/market/use-historical-chart';
+import { ChartRequestFeedback } from '../../_components/chart-request-feedback';
 
 import { useEffect, useMemo, useState } from 'react';
 import { Loader2, Plus, Save, X } from 'lucide-react';
 import { Area, ComposedChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { toast } from 'sonner';
 import type { PaperTrade } from './paper-types';
+import { FillTimeline } from './fill-timeline';
 
 interface TradeDetailDrawerProps {
   trade: PaperTrade | null;
@@ -48,19 +51,18 @@ function unwrapTrade(data: any): PaperTrade {
     mfeR: trade?.mfeR == null && plannedRisk > 0 && trade?.mfe != null ? Number(trade.mfe) / plannedRisk : numberOrNull(trade?.mfeR),
     maeR: trade?.maeR == null && plannedRisk > 0 && trade?.mae != null ? Number(trade.mae) / plannedRisk : numberOrNull(trade?.maeR),
     exitEfficiency: numberOrNull(trade?.exitEfficiency),
-    fills: Array.isArray(trade?.fills) ? trade.fills.map((fill: any) => ({
-      ...fill,
-      action: fill.action ?? fill.side,
-      kind: fill.kind ?? fill.type,
-      qty: Number(fill.qty),
-      price: Number(fill.price),
-    })) : [],
   } as PaperTrade;
 }
 
 export function TradeDetailDrawer({ trade, onClose, onChanged }: TradeDetailDrawerProps) {
-  const [current, setCurrent] = useState<PaperTrade | null>(trade);
-  const [history, setHistory] = useState<any[]>([]);
+  return trade ? <LoadedTradeDetailDrawer key={trade.id} trade={trade} onClose={onClose} onChanged={onChanged} /> : null;
+}
+
+function LoadedTradeDetailDrawer({ trade, onClose, onChanged }: TradeDetailDrawerProps & { trade: PaperTrade }) {
+  const [current, setCurrent] = useState<PaperTrade | null>(null);
+  const [detailAttempt, setDetailAttempt] = useState(0);
+  const [historyRevision, setHistoryRevision] = useState(0);
+  const chart = useHistoricalChart(trade?.symbol ?? null, '1y');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fillKind, setFillKind] = useState<'ADD' | 'REDUCE'>('ADD');
@@ -76,28 +78,39 @@ export function TradeDetailDrawer({ trade, onClose, onChanged }: TradeDetailDraw
   const [postNotes, setPostNotes] = useState('');
 
   useEffect(() => {
-    setCurrent(trade);
-    setPlanFollowed(trade?.planFollowed ?? null);
-    setRating(trade?.rating ? String(trade.rating) : '');
-    setEmotionTags(trade?.emotionTags ?? []);
-    setMistakeTags(trade?.mistakeTags ?? []);
-    setManagementNotes(trade?.managementNotes ?? '');
-    setPostNotes(trade?.postNotes ?? '');
-    setFillQty('');
-    setFillPrice(trade?.currentPrice ? String(trade.currentPrice) : '');
-    setWorkingStop(trade?.stopPrice ? String(trade.stopPrice) : '');
-    setWorkingTarget(trade?.targetPrice ? String(trade.targetPrice) : '');
-    setError(null);
-    if (!trade) return;
-    void apiFetch(`/api/market/historical?symbol=${encodeURIComponent(trade.symbol)}&period=1y`, { cache: 'no-store' })
-      .then((response) => response.ok ? response.json() : [])
-      .then((data) => setHistory(Array.isArray(data) ? data : data?.items ?? []));
-  }, [trade]);
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const response = await apiFetch(`/api/paper/trades/${encodeURIComponent(trade.id)}`, {
+          cache: 'no-store', signal: controller.signal,
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data?.error || 'Could not load the trade.');
+        const detail = unwrapTrade({ ...trade, ...(data?.trade ?? data) });
+        if (detail.id !== trade.id) throw new Error('Invalid trade response.');
+        if (controller.signal.aborted) return;
+        setCurrent(detail);
+        if (detail.detailUnavailable) setFillKind('REDUCE');
+        setPlanFollowed(detail.planFollowed ?? null);
+        setRating(detail.rating ? String(detail.rating) : '');
+        setEmotionTags(detail.emotionTags ?? []);
+        setMistakeTags(detail.mistakeTags ?? []);
+        setManagementNotes(detail.managementNotes ?? '');
+        setPostNotes(detail.postNotes ?? '');
+        setFillPrice(detail.currentPrice ? String(detail.currentPrice) : '');
+        setWorkingStop(detail.stopPrice ? String(detail.stopPrice) : '');
+        setWorkingTarget(detail.targetPrice ? String(detail.targetPrice) : '');
+      } catch (loadError) {
+        if (!controller.signal.aborted) setError(loadError instanceof Error ? loadError.message : 'Could not load the trade.');
+      }
+    })();
+    return () => controller.abort();
+  }, [trade, detailAttempt]);
 
-  const chartData = useMemo(() => history.map((bar) => ({
+  const chartData = useMemo(() => chart.data.map((bar) => ({
     date: bar?.date ?? '',
     close: Number(bar?.close ?? 0),
-  })).filter((bar) => bar.close > 0), [history]);
+  })).filter((bar) => bar.close > 0), [chart.data]);
 
   const patch = async (body: Record<string, unknown>) => {
     if (!current) return null;
@@ -156,6 +169,7 @@ export function TradeDetailDrawer({ trade, onClose, onChanged }: TradeDetailDraw
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data?.error || 'Could not add the fill.');
       setCurrent(unwrapTrade(data));
+      setHistoryRevision(value => value + 1);
       setFillQty('');
       toast.success(`Simulated ${action} ${qty} ${current.symbol} @ ${price}`);
       onChanged();
@@ -204,6 +218,7 @@ export function TradeDetailDrawer({ trade, onClose, onChanged }: TradeDetailDraw
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data?.error || 'Could not close the trade.');
       setCurrent(unwrapTrade(data));
+      setHistoryRevision(value => value + 1);
       onChanged();
     } catch (closeError: any) {
       setError(closeError?.message || 'Could not close the trade.');
@@ -212,7 +227,15 @@ export function TradeDetailDrawer({ trade, onClose, onChanged }: TradeDetailDraw
     }
   };
 
-  if (!current) return null;
+  if (!current) return (
+    <div className="fixed inset-0 z-[80] bg-black/60" onClick={onClose}>
+      <aside className="ml-auto h-full w-full max-w-3xl border-l border-border bg-card p-5" onClick={event => event.stopPropagation()}>
+        <button onClick={onClose} className="mb-4 rounded-md border border-border px-3 py-2 text-xs">Close</button>
+        {error ? <div role="alert">{error} <button onClick={() => { setError(null); setDetailAttempt(value => value + 1); }} className="underline">Retry</button></div>
+          : <p role="status">Loading trade...</p>}
+      </aside>
+    </div>
+  );
 
   const toggleTag = (tag: string, values: string[], setter: (next: string[]) => void) => {
     setter(values.includes(tag) ? values.filter((value) => value !== tag) : [...values, tag]);
@@ -231,6 +254,21 @@ export function TradeDetailDrawer({ trade, onClose, onChanged }: TradeDetailDraw
         </header>
 
         <div className="space-y-5 p-5">
+          {current.detailUnavailable && <div role="status" className="rounded border border-border p-3 text-xs">
+            Showing accounting fields only. Reductions and exits remain available. Reload to retrieve notes.
+            <button disabled={saving} className="ml-2 underline" onClick={() => setDetailAttempt(value => value + 1)}>Reload details</button>
+            <button disabled={saving} className="ml-2 underline" onClick={async () => {
+              if (!window.confirm('Clear all optional notes, tags and snapshots for this paper trade?')) return;
+              setSaving(true);
+              try {
+                await patch({ clearDetails: true, preNotes: null, managementNotes: null, postNotes: null,
+                  setupTag: null, strategyTag: null, regimeSnapshot: null, quantSnapshot: null, emotionTags: [], mistakeTags: [] });
+                setDetailAttempt(value => value + 1); onChanged();
+              } catch (cause) { setError(cause instanceof Error ? cause.message : 'Cleanup failed'); }
+              finally { setSaving(false); }
+            }}>Clear optional details</button>
+          </div>}
+          {current.excursionUnavailableReason && <p role="status" className="text-xs">{current.excursionUnavailableReason}</p>}
           <section className="grid gap-3 sm:grid-cols-4">
             {[
               ['Quantity', Number(current.qty || 0).toLocaleString()],
@@ -246,7 +284,7 @@ export function TradeDetailDrawer({ trade, onClose, onChanged }: TradeDetailDraw
           </section>
 
           <section className="h-56 rounded-lg border border-border bg-secondary/20 p-3">
-            {chartData.length > 1 ? (
+            {chart.loading || chart.error ? <ChartRequestFeedback request={chart} /> : chartData.length > 1 ? (
               <ResponsiveContainer width="100%" height="100%">
                 <ComposedChart data={chartData} margin={{ top: 8, right: 10, bottom: 0, left: 0 }}>
                   <XAxis dataKey="date" tick={{ fontSize: 9, fill: '#777' }} interval="preserveStartEnd" />
@@ -294,7 +332,7 @@ export function TradeDetailDrawer({ trade, onClose, onChanged }: TradeDetailDraw
               <div className="mb-3 grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
                 <input type="number" min="0" step="0.01" value={workingStop} onChange={(event) => setWorkingStop(event.target.value)} placeholder="Working stop" className="rounded-md border border-border bg-background px-3 py-2 font-mono text-sm" />
                 <input type="number" min="0" step="0.01" value={workingTarget} onChange={(event) => setWorkingTarget(event.target.value)} placeholder="Working target" className="rounded-md border border-border bg-background px-3 py-2 font-mono text-sm" />
-                <button onClick={() => void saveLevels()} disabled={saving} className="inline-flex items-center justify-center gap-1 rounded-md border border-border px-3 py-2 text-xs hover:bg-secondary"><Save className="h-3.5 w-3.5" /> Save levels</button>
+                <button onClick={() => void saveLevels()} disabled={saving || current.detailUnavailable} className="inline-flex items-center justify-center gap-1 rounded-md border border-border px-3 py-2 text-xs hover:bg-secondary"><Save className="h-3.5 w-3.5" /> Save levels</button>
               </div>
               <div className="grid gap-2 sm:grid-cols-[110px_1fr_1fr_auto_auto]">
                 <select value={fillKind} onChange={(event) => setFillKind(event.target.value as 'ADD' | 'REDUCE')} className="rounded-md border border-border bg-background px-2 py-2 text-sm">
@@ -303,7 +341,7 @@ export function TradeDetailDrawer({ trade, onClose, onChanged }: TradeDetailDraw
                 </select>
                 <input type="number" min="0" step="1" value={fillQty} onChange={(event) => setFillQty(event.target.value)} placeholder="Quantity" className="rounded-md border border-border bg-background px-3 py-2 font-mono text-sm" />
                 <input type="number" min="0" step="0.01" value={fillPrice} onChange={(event) => setFillPrice(event.target.value)} placeholder="Price" className="rounded-md border border-border bg-background px-3 py-2 font-mono text-sm" />
-                <button onClick={() => void addFill()} disabled={saving} className="inline-flex items-center justify-center gap-1 rounded-md border border-border px-3 py-2 text-xs hover:bg-secondary"><Plus className="h-3.5 w-3.5" /> Fill</button>
+                <button onClick={() => void addFill()} disabled={saving || (current.detailUnavailable && fillKind === 'ADD')} className="inline-flex items-center justify-center gap-1 rounded-md border border-border px-3 py-2 text-xs hover:bg-secondary"><Plus className="h-3.5 w-3.5" /> Fill</button>
                 <button onClick={() => void closeTrade()} disabled={saving} className="rounded-md bg-[#ff1744] px-3 py-2 text-xs font-semibold text-white hover:opacity-90">Exit all</button>
               </div>
             </section>
@@ -338,22 +376,12 @@ export function TradeDetailDrawer({ trade, onClose, onChanged }: TradeDetailDraw
               <label className="text-xs text-muted-foreground">Management notes<textarea value={managementNotes} onChange={(event) => setManagementNotes(event.target.value)} rows={3} className="mt-1 w-full resize-none rounded-md border border-border bg-background p-2 text-sm text-foreground" /></label>
               <label className="text-xs text-muted-foreground">Lesson / post-trade notes<textarea value={postNotes} onChange={(event) => setPostNotes(event.target.value)} rows={3} className="mt-1 w-full resize-none rounded-md border border-border bg-background p-2 text-sm text-foreground" /></label>
             </div>
-            <button onClick={() => void saveReview()} disabled={saving} className="mt-3 inline-flex items-center gap-2 rounded-md bg-[#00c853] px-4 py-2 text-xs font-semibold text-black disabled:opacity-50">
+            <button onClick={() => void saveReview()} disabled={saving || current.detailUnavailable} className="mt-3 inline-flex items-center gap-2 rounded-md bg-[#00c853] px-4 py-2 text-xs font-semibold text-black disabled:opacity-50">
               {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />} Save review
             </button>
           </section>
 
-          <section className="rounded-lg border border-border p-4">
-            <h3 className="mb-3 text-sm font-semibold">Fill timeline</h3>
-            {(current.fills?.length ?? 0) === 0 ? <p className="text-xs text-muted-foreground">No fills recorded.</p> : (
-              <div className="space-y-2">{current.fills?.map((fill) => (
-                <div key={fill.id} className="flex items-center justify-between rounded-md bg-secondary/30 px-3 py-2 text-xs">
-                  <span><span className={fill.action === 'BUY' ? 'text-[#00c853]' : 'text-[#ff1744]'}>{fill.action}</span> {fill.qty} · {fill.kind}</span>
-                  <span className="font-mono">{money(fill.price)} · {new Date(fill.filledAt).toLocaleString()}</span>
-                </div>
-              ))}</div>
-            )}
-          </section>
+          <FillTimeline key={historyRevision} tradeId={current.id} />
 
           {error && <div className="rounded-md border border-[#ff1744]/30 bg-[#ff1744]/10 px-3 py-2 text-xs text-[#ff1744]">{error}</div>}
         </div>

@@ -31,6 +31,60 @@ def until(predicate, timeout=12):
 
 
 class LifecycleTests(unittest.TestCase):
+    def test_manifest_recovery_rejects_malformed_ticker_before_usage_access(self):
+        state = empty(self.prepare({'NVDA': 'success'}))
+        state['results'][0]['ticker'] = '../NVDA'
+        atomic_json(self.directory / 'state.json', state)
+        atomic_json(self.directory / 'manifest.json', {})
+        self.assertIsNone(control(self.directory))
+
+    def test_usage_publication_during_live_status_polling(self):
+        self.prepare({'NVDA': 'usage_burst'})
+        child = self.launch(12)
+        final = self.finished()
+        child.wait(timeout=8)
+        self.assertEqual(final['status'], 'completed', final.get('error'))
+        state = final['results'][0]['finalState']
+        self.assertIn('NVDA fixture thesis', state['final_trade_decision'])
+        self.assertEqual([t['status'] for t in state['desk_usage']['tools']], ['done'] * 36)
+
+    def test_usage_failure_does_not_require_readable_usage_file(self):
+        from desk_policy import USAGE_FAILURE
+        self.prepare({'NVDA': 'usage_failure'})
+        child = self.launch(8)
+        final = self.finished()
+        child.wait(timeout=8)
+        self.assertEqual(final['status'], 'failed')
+        self.assertEqual(final['error'], USAGE_FAILURE)
+        self.assertIsNone(final['results'][0]['signal'])
+
+    def test_request_watchdog_stops_uncooperative_work_before_ticker_deadline(self):
+        self.prepare({'NVDA': 'deadline_stall'})
+        start = time.monotonic()
+        child = self.launch(8)
+        final = self.finished()
+        child.wait(timeout=8)
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual(final['status'], 'failed')
+        self.assertEqual(final['error'], 'Market Analyst model elapsed deadline reached; research incomplete')
+        self.assertEqual(final['results'][0]['finalState']['news_report'], 'completed news evidence')
+        heartbeat = self.directory / 'heartbeat-NVDA'
+        first = heartbeat.read_text()
+        time.sleep(.2)
+        self.assertEqual(heartbeat.read_text(), first)
+
+    def test_budget_failure_surfaces_safe_reason_and_retains_partial_memos(self):
+        self.prepare({'NVDA': 'budget_failure'})
+        child = self.launch(8)
+        final = self.finished()
+        child.wait(timeout=8)
+        self.assertEqual(final['status'], 'failed')
+        self.assertEqual(final['error'], 'Model output truncated; research incomplete')
+        row = final['results'][0]
+        self.assertIsNone(row['signal'])
+        self.assertEqual(row['finalState']['news_report'], 'completed news evidence')
+        self.assertNotIn('PRIVATE_FIELD', json.dumps(final))
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='desk9-')
         self.directory = Path(self.temp.name) / 'user-one' / 'run-one'

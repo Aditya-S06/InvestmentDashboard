@@ -44,11 +44,20 @@ def _env(name: str, default: str = "") -> str:
 
 
 def _environment() -> str:
-    return _env("WEBULL_ENVIRONMENT", "prod").lower()
+    """Resolve to 'sandbox', 'prod' or 'invalid'. Keep aligned with lib/webull/config.ts.
+
+    Unset or blank means sandbox. An unrecognized value never falls through to live.
+    """
+    value = _env("WEBULL_ENVIRONMENT").lower()
+    if value in ("", "sandbox", "uat", "test"):
+        return "sandbox"
+    if value in ("prod", "production", "live"):
+        return "prod"
+    return "invalid"
 
 
 def _is_sandbox_env() -> bool:
-    return _environment() in ("sandbox", "uat", "test")
+    return _environment() == "sandbox"
 
 
 def _credentials() -> tuple[str, str]:
@@ -63,6 +72,8 @@ def _credentials() -> tuple[str, str]:
 
 
 def is_configured() -> bool:
+    if _environment() == "invalid":
+        return False
     key, secret = _credentials()
     return bool(key and secret)
 
@@ -154,6 +165,9 @@ def _as_rows(data: Any, *list_keys: str) -> List[Any]:
 
 
 def _build_api_client():
+    if _environment() == "invalid":
+        raise RuntimeError("WEBULL_ENVIRONMENT must be sandbox or prod")
+
     from webull.core.client import ApiClient
 
     _configure_sdk_logging()
@@ -612,6 +626,8 @@ def live_trading_enabled() -> bool:
 
 
 def _assert_trading_allowed(force_cli: bool) -> Optional[str]:
+    if _environment() == "invalid":
+        return "invalid_environment"
     if force_cli:
         print("webull_cli force-cli trading bypass", file=sys.stderr)
         return None
@@ -650,18 +666,38 @@ def preview_order(account_id: str, order: Dict[str, Any], force_cli: bool = Fals
         return {"error": str(e)[:300], "accountId": account_id, "configured": True}
 
 
+def _place_outcome(error: Exception) -> str:
+    """'rejected' only when Webull itself answered with a definite client error.
+
+    Timeouts, dropped connections, 5xx and unreadable replies may follow an
+    accepted order, so they stay 'unknown'. 409 can mean the order already exists.
+    """
+    status = getattr(error, "http_status", None)
+    if isinstance(status, int) and 400 <= status < 500 and status not in (408, 409):
+        return "rejected"
+    return "unknown"
+
+
 def place_order(account_id: str, order: Dict[str, Any], force_cli: bool = False) -> Dict[str, Any]:
     blocked = _assert_trading_allowed(force_cli)
     if blocked:
-        return {"error": blocked, "accountId": account_id}
+        return {"error": blocked, "accountId": account_id, "orderOutcome": "not_sent"}
     if not is_configured():
-        return {"error": "not_configured", "configured": False}
+        return {"error": "not_configured", "configured": False, "orderOutcome": "not_sent"}
     try:
-        trade = get_trade_client()
-        data = _response_json(_order_v3(trade).place_order(account_id=account_id, new_orders=[order]))
+        client = _order_v3(get_trade_client())
+    except Exception as e:
+        return {"error": str(e)[:300], "accountId": account_id, "configured": True, "orderOutcome": "not_sent"}
+    try:
+        data = _response_json(client.place_order(account_id=account_id, new_orders=[order]))
         return {"accountId": account_id, "result": data, "configured": True}
     except Exception as e:
-        return {"error": str(e)[:300], "accountId": account_id, "configured": True}
+        return {
+            "error": str(e)[:300],
+            "accountId": account_id,
+            "configured": True,
+            "orderOutcome": _place_outcome(e),
+        }
 
 
 def replace_order(account_id: str, modify: Dict[str, Any], force_cli: bool = False) -> Dict[str, Any]:

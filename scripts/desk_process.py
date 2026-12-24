@@ -54,7 +54,13 @@ def safe_path(path):
     return path
 
 
-def atomic_json(path, value):
+def usage_lock(path, wait=.1):
+    # Separate from control.lock: the graph never waits on a supervisor
+    # operation that might itself be waiting for the graph to exit.
+    return Lock(path.with_suffix('.lock'), wait=wait)
+
+
+def atomic_json(path, value, *, retry_until=None):
     path = safe_path(path)
     temp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
     try:
@@ -62,7 +68,18 @@ def atomic_json(path, value):
             stream.write(redact(json.dumps(value, ensure_ascii=False)))
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp, path)
+        # Retry only the already-fsynced rename, never the work it records.
+        for delay in (.005, .010, .020, .040, .080, None):
+            try:
+                os.replace(temp, path)
+                break
+            except OSError as exc:
+                if (retry_until is None or getattr(exc, 'winerror', None) not in (5, 32)
+                        or delay is None or time.monotonic() + delay >= retry_until):
+                    raise
+                time.sleep(delay)
+                if time.monotonic() >= retry_until:
+                    raise
     finally:
         temp.unlink(missing_ok=True)
 

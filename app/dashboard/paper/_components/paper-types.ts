@@ -24,12 +24,14 @@ export interface TradeFill {
 }
 
 export interface PaperTrade {
+  detailUnavailable?: boolean;
+  excursionUnavailableReason?: string;
   id: string;
   symbol: string;
   side: TradeSide;
   status: TradeStatus;
-  thesis: string;
-  invalidation: string;
+  thesis?: string;
+  invalidation?: string;
   plannedEntry?: number | null;
   plannedStop?: number | null;
   plannedTarget?: number | null;
@@ -68,12 +70,12 @@ export interface PaperTrade {
   preNotes?: string | null;
   managementNotes?: string | null;
   postNotes?: string | null;
-  fills?: TradeFill[];
   createdAt?: string;
   updatedAt?: string;
 }
 
 export interface JournalReview {
+  detailUnavailable?: boolean;
   id: string;
   periodType: 'DAY' | 'WEEK';
   periodStart: string;

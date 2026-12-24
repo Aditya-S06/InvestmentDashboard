@@ -8,10 +8,14 @@ import { listDeskCheckpointTickers } from '@/lib/desk/config';
 import { isDeskTicker, type DeskCheckpointListing } from '@/lib/desk/types';
 import { DeskCheckpointConflict, validateDeskArtifactPaths, withDeskCheckpointControl } from '@/lib/desk/runner';
 import { prisma } from '@/lib/prisma';
+import { workRateLimit } from '@/lib/security/work-rate-limit';
+import { checkpointBusyResponse } from '@/lib/desk/checkpoint-admission';
 
 export async function GET(req: NextRequest) {
   const auth = await requireDeskAccess();
   if (auth instanceof NextResponse) return auth;
+  const limited = workRateLimit(auth.userId, 'checkpoint');
+  if (limited) return limited;
   try {
     validateDeskArtifactPaths(auth.userId);
     const requested = req.nextUrl.searchParams.get('tickers');
@@ -29,7 +33,9 @@ export async function GET(req: NextRequest) {
       return rows;
     });
     return NextResponse.json({ checkpoints, tickers: checkpoints.filter(c => c.checkpoints.length).map(c => c.ticker) });
-  } catch {
+  } catch (error) {
+    const busy = checkpointBusyResponse(error);
+    if (busy) return busy;
     return NextResponse.json({ error: 'Checkpoint inspection unavailable or busy; retry.' }, { status: 503 });
   }
 }
@@ -37,6 +43,8 @@ export async function GET(req: NextRequest) {
 async function DELETEHandler(req: NextRequest) {
   const auth = await requireDeskAccess();
   if (auth instanceof NextResponse) return auth;
+  const limited = workRateLimit(auth.userId, 'checkpoint');
+  if (limited) return limited;
   const body = await req.json().catch(() => null);
   const ticker = typeof body?.ticker === 'string' ? body.ticker.trim().toUpperCase() : '';
   if (!isDeskTicker(ticker)) return NextResponse.json({ error: 'Invalid ticker' }, { status: 400 });
@@ -49,6 +57,8 @@ async function DELETEHandler(req: NextRequest) {
     });
     return NextResponse.json(result);
   } catch (error) {
+    const busy = checkpointBusyResponse(error);
+    if (busy) return busy;
     return NextResponse.json({ error: error instanceof DeskCheckpointConflict ? error.message : 'Checkpoint clear unavailable; retry.' }, { status: error instanceof DeskCheckpointConflict ? 409 : 503 });
   }
 }

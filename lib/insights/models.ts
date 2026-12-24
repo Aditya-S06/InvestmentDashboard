@@ -4,11 +4,11 @@
  * Easy to change — keep ids in sync with https://openrouter.ai/models
  */
 export const INSIGHTS_MODEL_OPTIONS = [
-  { id: 'google/gemini-3.5-flash', label: 'Gemini 3.5 Flash' },
-  { id: 'x-ai/grok-4.5', label: 'Grok 4.5' },
-  { id: 'anthropic/claude-sonnet-5', label: 'Claude Sonnet 5' },
-  { id: 'openai/gpt-5.6-luna-pro', label: 'GPT 5.6 Luna Pro' },
-  { id: 'deepseek/deepseek-v4-pro', label: 'DeepSeek V4 Pro' },
+  { id: 'google/gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' },
+  { id: 'x-ai/grok-4.7', label: 'Grok 4.7' },
+  { id: 'anthropic/claude-sonnet-5.5', label: 'Claude Sonnet 5.5' },
+  { id: 'openai/gpt-6-luna-pro', label: 'GPT-6 Luna Pro' },
+  { id: 'deepseek/deepseek-v4.1-flash-1017', label: 'DeepSeek V4.1 Flash' },
 ] as const;
 
 export type InsightsModelId = (typeof INSIGHTS_MODEL_OPTIONS)[number]['id'];

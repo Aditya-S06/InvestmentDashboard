@@ -17,8 +17,10 @@ const HISTORICAL_PERIODS = new Set([
   '5y',
   '10y',
   'ytd',
-  'max',
 ]);
+
+// Ten years of daily bars, including markets that trade seven days a week.
+export const MAX_HISTORICAL_BARS = 3700;
 
 export const MAX_SEARCH_QUERY_LENGTH = 40;
 

@@ -42,6 +42,45 @@ describe('fetch SSE decoding', () => {
 });
 
 describe('reconnect and ticker state', () => {
+  it('honors summary polling overload without extra report or stream requests', async () => {
+    const abort=new AbortController();
+    const fetcher=vi.fn<typeof fetch>().mockImplementation(async url => {
+      if (String(url).includes('?view=summary')) return new Response(null,{ status:429,headers:{ 'Retry-After':'7' } });
+      if (String(url).includes('/stream')) return new Response(new ReadableStream({}),{ headers:{ 'Content-Type':'text/event-stream' } });
+      return Response.json(run());
+    });
+    const work=connectDeskStream({ runId:'run-one',signal:abort.signal,fetch:fetcher,onRun:vi.fn(),onEvent:vi.fn(),onError:vi.fn() });
+    await flush(); await vi.advanceTimersByTimeAsync(2000);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(6999);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    abort.abort(); await work;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it('polls summaries and fetches full reports only when the stored revision changes', async () => {
+    const abort = new AbortController();
+    let revision = 'revision-one';
+    let fullReads = 0;
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async url => {
+      if (String(url).includes('/stream')) return new Response(new ReadableStream({}), { headers: { 'Content-Type': 'text/event-stream' } });
+      if (String(url).includes('?view=summary')) return Response.json({ view: 'summary', id: 'run-one', status: 'running', updatedAt: revision });
+      fullReads++;
+      return Response.json({ ...run(), updatedAt: revision, finalState: { report: revision } });
+    });
+    const onRun = vi.fn();
+    const work = connectDeskStream({ runId: 'run-one', signal: abort.signal, fetch: fetcher,
+      onRun, onEvent: vi.fn(), onError: vi.fn() });
+    await flush(); await vi.advanceTimersByTimeAsync(4000);
+    expect(fullReads).toBe(1); expect(onRun).toHaveBeenCalledOnce();
+    revision = 'revision-two';
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(fullReads).toBe(2);
+    expect(onRun.mock.lastCall?.[0].finalState).toEqual({ report: 'revision-two' });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(fullReads).toBe(2);
+    abort.abort(); await work;
+  });
+
   it('display eviction does not truncate delivery or reset the reconnect cursor', async () => {
     const rows = Array.from({ length: 650 }, (_, index) => event(index + 1, 'desk_memo', { text: `memo ${index}` }));
     let streams = 0;
@@ -149,6 +188,75 @@ describe('reconnect and ticker state', () => {
 });
 
 describe('retry ownership and failure classification', () => {
+  it('rotates an interrupted terminal replay without losing or duplicating events', async () => {
+    let streams = 0;
+    const seen = vi.fn();
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async url => {
+      if (!String(url).includes('/stream')) return Response.json(run('completed'));
+      if (++streams === 1) return sse(frame(event(1, 'desk_memo', { text: 'first' }))
+        + 'event: desk_reconnect\ndata: {}\n\n');
+      expect(String(url)).toContain(`after=${encodeURIComponent(id(1))}`);
+      return sse(frame(event(1, 'desk_memo', { text: 'first' })) + frame(event(2, 'desk_memo', { text: 'second' })));
+    });
+    const work = connectDeskStream({ runId: 'run-one', signal: new AbortController().signal, fetch: fetcher,
+      onRun: vi.fn(), onEvent: seen, onError: vi.fn() });
+    await vi.advanceTimersByTimeAsync(500); await work;
+    expect(seen.mock.calls.map(call => call[0].id)).toEqual([id(1), id(2)]);
+    expect(streams).toBe(2); expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([429, 503])('honors Retry-After on %s without polling during overload and retains the cursor', async status => {
+    const abort = new AbortController();
+    const seen = vi.fn();
+    let streams = 0;
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async url => {
+      if (!String(url).includes('/stream')) return Response.json(run());
+      streams++;
+      if (streams === 1) return sse(frame(event(1, 'desk_memo', { text: 'saved' })));
+      expect(String(url)).toContain(`after=${encodeURIComponent(id(1))}`);
+      if (streams === 2) return new Response(null, { status, headers: { 'Retry-After': '7' } });
+      abort.abort();
+      return sse('');
+    });
+    const work = connectDeskStream({ runId: 'run-one', signal: abort.signal, fetch: fetcher,
+      onRun: vi.fn(), onEvent: seen, onError: vi.fn() });
+    await flush(); await vi.advanceTimersByTimeAsync(500);
+    expect(streams).toBe(2);
+    const calls = fetcher.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(6999);
+    expect(fetcher).toHaveBeenCalledTimes(calls);
+    await vi.advanceTimersByTimeAsync(1); await work;
+    expect(streams).toBe(3); expect(seen).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('honors HTTP-date retry hints and allows abort during the wait', async () => {
+    const abort = new AbortController();
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async url => String(url).includes('/stream')
+      ? new Response(null, { status: 503, headers: { 'Retry-After': new Date(Date.now() + 20_000).toUTCString() } })
+      : Response.json(run()));
+    const work = connectDeskStream({ runId: 'run-one', signal: abort.signal, fetch: fetcher,
+      onRun: vi.fn(), onEvent: vi.fn(), onError: vi.fn() });
+    await flush(); await vi.advanceTimersByTimeAsync(10_000);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    abort.abort(); await work;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('retries an overloaded terminal replay instead of treating rejection as completed delivery', async () => {
+    let streams = 0;
+    const seen = vi.fn();
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async url => {
+      if (!String(url).includes('/stream')) return Response.json(run('completed'));
+      return ++streams === 1 ? new Response(null, { status: 429, headers: { 'Retry-After': '3' } })
+        : sse(frame(event(1, 'desk_memo', { text: 'history' })));
+    });
+    const work = connectDeskStream({ runId: 'run-one', signal: new AbortController().signal, fetch: fetcher,
+      onRun: vi.fn(), onEvent: seen, onError: vi.fn() });
+    await vi.advanceTimersByTimeAsync(3000); await work;
+    expect(streams).toBe(2); expect(seen).toHaveBeenCalledOnce();
+  });
+
   it.each([400, 401, 403, 404, 410])('permanent stream HTTP %s stops without retry', async status => {
     const fetcher = vi.fn<typeof fetch>().mockImplementation(async url => String(url).includes('/stream')
       ? new Response(null, { status }) : Response.json(run()));

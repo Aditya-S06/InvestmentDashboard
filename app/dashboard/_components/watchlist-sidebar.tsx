@@ -1,8 +1,9 @@
 'use client';
 
 import { useState } from 'react';
-import { Star, TrendingUp, TrendingDown, Bookmark, ChevronDown, ChevronRight, GripVertical } from 'lucide-react';
+import { Star, TrendingUp, TrendingDown, Bookmark, ChevronDown, ChevronRight, GripVertical, RefreshCw } from 'lucide-react';
 import type { TickerCardData, WatchlistItem } from '@/lib/types';
+import { formatAsOf } from '@/lib/market/quotes';
 import { groupWatchlistBySector } from '@/lib/watchlist-sectors';
 import { useTradeTicketOptional } from './trade-ticket-provider';
 
@@ -11,6 +12,7 @@ const DRAG_MIME = 'application/x-market-intel-ticker';
 interface WatchlistSidebarProps {
   watchlist: WatchlistItem[];
   prices: Record<string, TickerCardData>;
+  freshness: { checkedAt: number | null; refreshing: boolean; failed: boolean; onRefresh: () => void };
   loading?: boolean;
   onSelectTicker: (symbol: string) => void;
   onRemove: (symbol: string) => void;
@@ -28,6 +30,7 @@ function WatchlistRow({
   onRemove: (symbol: string) => void;
 }) {
   const isPositive = (data?.change ?? 0) >= 0;
+  const asOf = formatAsOf(data?.asOf);
   const trade = useTradeTicketOptional();
 
   const handleDragStart = (e: React.DragEvent) => {
@@ -78,23 +81,24 @@ function WatchlistRow({
           {data?.name && <p className="text-[9px] text-muted-foreground truncate">{data.name}</p>}
         </div>
       </div>
-      <div className="text-right shrink-0 ml-2">
+      <div className="text-right shrink-0 ml-2" title={data ? (asOf ? `Quote as of ${asOf}` : 'Quote time unavailable') : undefined}>
         <p className="font-mono text-xs font-medium">{data?.price ? `$${data.price.toFixed(2)}` : '—'}</p>
-        {data && (
+        {data?.changePercent != null && (
           <p
             className={`font-mono text-[10px] flex items-center gap-0.5 justify-end ${isPositive ? 'text-[#00c853]' : 'text-[#ff1744]'}`}
           >
             {isPositive ? <TrendingUp className="w-2.5 h-2.5" /> : <TrendingDown className="w-2.5 h-2.5" />}
             {isPositive ? '+' : ''}
-            {data?.changePercent?.toFixed?.(2) ?? '0'}%
+            {data.changePercent.toFixed(2)}%
           </p>
         )}
+        {asOf && <p className="text-[9px] text-muted-foreground">{asOf}</p>}
       </div>
     </div>
   );
 }
 
-export function WatchlistSidebar({ watchlist, prices, loading, onSelectTicker, onRemove }: WatchlistSidebarProps) {
+export function WatchlistSidebar({ watchlist, prices, freshness, loading, onSelectTicker, onRemove }: WatchlistSidebarProps) {
   const sectors = groupWatchlistBySector(watchlist ?? []);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
 
@@ -111,6 +115,26 @@ export function WatchlistSidebar({ watchlist, prices, loading, onSelectTicker, o
           {watchlist?.length ?? 0} · {sectors.length} sectors
         </span>
       </div>
+
+      {(watchlist?.length ?? 0) > 0 && (
+        <div className="flex items-center justify-between gap-2 border-b border-border/40 px-4 py-1.5 text-[10px]">
+          <span role="status" className={freshness.failed ? 'text-[#ffa726]' : 'text-muted-foreground'}>
+            {freshness.refreshing ? 'Updating prices…'
+              : freshness.failed ? 'Some prices could not be updated. Check the time on each one.'
+                : freshness.checkedAt ? `Checked ${formatAsOf(freshness.checkedAt)} · Yahoo, may be delayed` : 'Prices not loaded yet'}
+          </span>
+          <button
+            type="button"
+            onClick={freshness.onRefresh}
+            disabled={freshness.refreshing}
+            aria-label="Refresh prices"
+            title="Refresh prices"
+            className="rounded p-1 text-muted-foreground hover:bg-secondary hover:text-foreground disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3 w-3 ${freshness.refreshing ? 'animate-spin' : ''}`} />
+          </button>
+        </div>
+      )}
 
       <div className="flex-1 overflow-y-auto">
         {loading && (watchlist?.length ?? 0) === 0 ? (

@@ -157,7 +157,7 @@ def _redacting_fetcher(func):
     # Plain vendor fetchers return prompt-bound text, not tool results.
     @wraps(func)
     def wrapper(*args, **kwargs):
-        result = func(*args, **kwargs)
+        result = RUNTIME.tool(func.__name__, func, args, kwargs) if RUNTIME else func(*args, **kwargs)
         return clean(result)
     return wrapper
 

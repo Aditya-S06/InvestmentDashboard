@@ -1,15 +1,17 @@
 import type { DeskStreamEvent } from './stream-protocol';
 import { deskStreamTerminal } from './stream-protocol';
 import type { DeskRunStatus } from './types';
+import { DESK_AGENT_LABELS } from './presentation';
 
 export type DeskTickerLive = {
   phase: string | null;
   agentStatus: Record<string, 'idle' | 'running' | 'done'>;
   debateRound: number | null; debateSide: string | null;
   memoAgent: string | null; memoText: string; done: boolean;
+  memos: Record<string, string>;
 };
 export const emptyDeskTickerLive = (): DeskTickerLive => ({
-  phase: null, agentStatus: {}, debateRound: null, debateSide: null, memoAgent: null, memoText: '', done: false,
+  phase: null, agentStatus: {}, debateRound: null, debateSide: null, memoAgent: null, memoText: '', done: false, memos: {},
 });
 // Presentation only: 300 short summaries keep the live pane useful without
 // growing its array/DOM for the lifetime of a run. Durable events are untouched.
@@ -79,6 +81,10 @@ export function reduceDeskStream(state: DeskLiveState, event: DeskStreamEvent, t
     case 'desk_error': text += ` ${data.message ?? ''}`; break;
   }
   const overflow = Math.max(0, state.log.length + 1 - DESK_DISPLAY_EVENT_LIMIT);
+  if ((name === 'desk_memo' || name === 'desk_debate') && next.memoAgent && next.memoText
+    && Object.prototype.hasOwnProperty.call(DESK_AGENT_LABELS, next.memoAgent)) {
+    next.memos = { ...current.memos, [next.memoAgent]: next.memoText };
+  }
   return {
     activeTicker: ticker,
     displayTicker: tickers.indexOf(ticker) > tickers.indexOf(state.displayTicker ?? '') ? ticker : state.displayTicker,

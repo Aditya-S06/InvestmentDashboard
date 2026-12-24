@@ -241,10 +241,12 @@ def remember(user, value, config, backend_url):
 
 
 def graph_settings(saved):
-    from desk_policy import VERSION
+    from desk_policy import LEGACY_DEEP_MODEL, VERSION
     if saved.get('graphSettings', {}).get('desk_policy_version') != VERSION:
         raise ValueError('Checkpoint uses an older Desk budget policy; start a fresh run.')
     values = {k: saved['graphSettings'][k] for k in CONFIG_FIELDS}
+    if values['deep_think_llm'] == LEGACY_DEEP_MODEL:
+        raise ValueError('Checkpoint uses the previous Desk manager model. Start a fresh run.')
     if any(v is not None and (isinstance(v, bool) or not isinstance(v, (str, int, float))) for v in values.values()):
         raise ValueError('Invalid saved graph settings')
     if any(not isinstance(values[k], str) or not values[k].strip() for k in ('deep_think_llm', 'quick_think_llm', 'output_language')):
@@ -253,6 +255,7 @@ def graph_settings(saved):
 
 
 def listed(user, tickers):
+    from desk_policy import LEGACY_DEEP_MODEL, VERSION
     output = []
     for ticker in tickers:
         directory, db = paths(user, ticker)
@@ -277,6 +280,12 @@ def listed(user, tickers):
                     item['reason'] = (
                         f'Checkpoint saved under TradingAgents {seen}; resume requires '
                         f'the v{UPSTREAM_VERSION} epoch. Clear it or finish it on the old pin.')
+                    continue
+                if entry.get('graphSettings', {}).get('desk_policy_version') != VERSION:
+                    item['reason'] = 'Older Desk budget policy. Start a fresh run for the new model settings.'
+                    continue
+                if entry['graphSettings'].get('deep_think_llm') == LEGACY_DEEP_MODEL:
+                    item['reason'] = 'Checkpoint uses the previous Desk manager model. Start a fresh run.'
                     continue
                 value = _entry_settings(entry)
                 graph_settings(entry)

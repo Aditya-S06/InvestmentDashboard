@@ -4,7 +4,9 @@ export const dynamic = 'force-dynamic';
 import { Prisma } from '@prisma/client';
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
+import { workRateLimit } from '@/lib/security/work-rate-limit';
 import {
+  PaperApiError,
   optionalString,
   paperError,
   paperJson,
@@ -16,13 +18,15 @@ import {
 import {
   assertRiskWithinLimit,
   calculateTradeRisk,
-  positiveDecimal,
+  positiveInputDecimal,
   riskPercent,
   validateStop,
 } from '@/lib/paper/math';
 import { getPaperQuote, normalizeUsEquitySymbol } from '@/lib/paper/market';
 import { getBookEquityForUser, getOrCreatePaperAccount } from '@/lib/paper/service';
 import type { PaperSide, PaperStatus } from '@/lib/paper/types';
+import { tradeSummarySelect } from '@/lib/paper/history';
+import { boundedPaperJson } from '@/lib/paper/limits';
 
 const TRADE_STATUSES = new Set<PaperStatus>(['PLANNED', 'OPEN', 'CLOSED', 'CANCELLED']);
 const TRADE_SIDES = new Set<PaperSide>(['LONG', 'SHORT']);
@@ -30,7 +34,7 @@ const TRADE_SIDES = new Set<PaperSide>(['LONG', 'SHORT']);
 function jsonValue(value: unknown, field: string): Prisma.InputJsonValue | undefined {
   if (value == null) return undefined;
   try {
-    JSON.stringify(value);
+    boundedPaperJson(value);
     return value as Prisma.InputJsonValue;
   } catch {
     throw new Error(`${field} must be valid JSON`);
@@ -40,6 +44,8 @@ function jsonValue(value: unknown, field: string): Prisma.InputJsonValue | undef
 export async function GET(request: Request) {
   const userId = await requirePaperUser();
   if (userId instanceof NextResponse) return userId;
+  const limited = workRateLimit(userId, 'paperRead');
+  if (limited) return limited;
   try {
     const url = new URL(request.url);
     const statusValue = url.searchParams.get('status')?.toUpperCase() as PaperStatus | undefined;
@@ -57,14 +63,14 @@ export async function GET(request: Request) {
         ...(sideValue ? { side: sideValue } : {}),
         ...(symbol ? { symbol: normalizeUsEquitySymbol(symbol) } : {}),
       },
-      include: { fills: { orderBy: [{ filledAt: 'asc' }, { createdAt: 'asc' }] } },
+      select: tradeSummarySelect,
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: limit + 1,
       ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
     });
     const hasMore = trades.length > limit;
     const items = hasMore ? trades.slice(0, limit) : trades;
-    return paperJson({ items, nextCursor: hasMore ? items[items.length - 1]?.id : null });
+    return paperJson({ items, nextCursor: hasMore ? items[items.length - 1]?.id : null }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     return paperError(error);
   }
@@ -73,6 +79,8 @@ export async function GET(request: Request) {
 async function POSTHandler(request: Request) {
   const userId = await requirePaperUser();
   if (userId instanceof NextResponse) return userId;
+  const limited = workRateLimit(userId, 'paperWrite');
+  if (limited) return limited;
   try {
     const body = await readJsonObject(request);
     const symbol = normalizeUsEquitySymbol(body.symbol);
@@ -83,15 +91,15 @@ async function POSTHandler(request: Request) {
     const thesis = requiredString(body.thesis, 'thesis');
     const invalidation = requiredString(body.invalidation, 'invalidation');
     const plannedEntry =
-      body.plannedEntry == null ? undefined : positiveDecimal(body.plannedEntry as string, 'plannedEntry');
-    const stop = positiveDecimal((body.stop ?? body.plannedStop) as string, 'stop');
+      body.plannedEntry == null ? undefined : positiveInputDecimal(body.plannedEntry as string, 'plannedEntry');
+    const stop = positiveInputDecimal((body.stop ?? body.plannedStop) as string, 'stop');
     const plannedStop =
-      body.plannedStop == null ? stop : positiveDecimal(body.plannedStop as string, 'plannedStop');
+      body.plannedStop == null ? stop : positiveInputDecimal(body.plannedStop as string, 'plannedStop');
     const plannedTarget =
-      body.plannedTarget == null ? undefined : positiveDecimal(body.plannedTarget as string, 'plannedTarget');
-    const target = body.target == null ? plannedTarget : positiveDecimal(body.target as string, 'target');
+      body.plannedTarget == null ? undefined : positiveInputDecimal(body.plannedTarget as string, 'plannedTarget');
+    const target = body.target == null ? plannedTarget : positiveInputDecimal(body.target as string, 'target');
     const plannedShares =
-      body.plannedShares == null ? undefined : positiveDecimal(body.plannedShares as string, 'plannedShares');
+      body.plannedShares == null ? undefined : positiveInputDecimal(body.plannedShares as string, 'plannedShares', 6);
     validateStop(plannedEntry ?? quote.price, plannedStop, side);
 
     const account = await getOrCreatePaperAccount(userId);
@@ -142,7 +150,6 @@ async function POSTHandler(request: Request) {
         mistakeTags: stringArray(body.mistakeTags, 'mistakeTags') ?? [],
         preNotes: optionalString(body.preNotes, 'preNotes'),
       },
-      include: { fills: true },
     });
     return paperJson(trade, 201);
   } catch (error) {

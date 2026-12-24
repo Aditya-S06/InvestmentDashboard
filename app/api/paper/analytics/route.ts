@@ -1,56 +1,57 @@
+import { workRateLimit } from '@/lib/security/work-rate-limit';
 export const dynamic = 'force-dynamic';
 
 import { Prisma } from '@prisma/client';
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { optionalDate, paperError, paperJson, requirePaperUser } from '@/lib/paper/http';
+import { PaperApiError, optionalDate, paperError, paperJson, requirePaperUser } from '@/lib/paper/http';
 import { getOrCreatePaperAccount } from '@/lib/paper/service';
 
-type ClosedTrade = Awaited<ReturnType<typeof loadClosedTrades>>[number];
+type ClosedTrade = Pick<import('@prisma/client').PaperTrade,
+  'id' | 'symbol' | 'side' | 'realizedPnl' | 'realizedR' | 'fees' | 'planFollowed' |
+  'setupTag' | 'strategyTag' | 'emotionTags' | 'mistakeTags' | 'openedAt' | 'closedAt'> & { regime: string | null };
 
-async function loadClosedTrades(userId: string, from?: Date, to?: Date) {
-  return prisma.paperTrade.findMany({
-    where: {
-      userId,
-      status: 'CLOSED',
-      closedAt: {
-        ...(from ? { gte: from } : {}),
-        ...(to ? { lte: to } : {}),
-      },
-    },
-    orderBy: [{ closedAt: 'asc' }, { id: 'asc' }],
-  });
+async function loadClosedTrades(userId: string, from?: Date, to?: Date): Promise<ClosedTrade[]> {
+  // Reuse exactly the same projection and scope for budget and hydration. Narratives
+  // and unrelated snapshot keys are never materialized in Node or in the byte sum.
+  const selected = Prisma.sql`SELECT trade.id, trade.symbol, trade.side, trade."realizedPnl",
+    trade."realizedR", trade.fees, trade."planFollowed", trade."setupTag", trade."strategyTag",
+    trade."emotionTags", trade."mistakeTags", trade."openedAt", trade."closedAt",
+    CASE WHEN jsonb_typeof(trade."regimeSnapshot"->'regime') = 'string'
+      THEN trade."regimeSnapshot"->>'regime' ELSE NULL END AS regime
+    FROM "PaperTrade" trade WHERE trade."userId"=${userId} AND trade.status='CLOSED'
+      ${from ? Prisma.sql`AND trade."closedAt" >= ${from}` : Prisma.empty}
+      ${to ? Prisma.sql`AND trade."closedAt" <= ${to}` : Prisma.empty}
+    ORDER BY trade."closedAt", trade.id LIMIT 5001`;
+  return prisma.$transaction(async tx => {
+    await tx.$executeRaw`SET LOCAL statement_timeout = '5s'`;
+    const [budget] = await tx.$queryRaw<{ count: bigint; bytes: bigint }[]>(Prisma.sql`
+      WITH selected AS MATERIALIZED (${selected})
+      SELECT COUNT(*) AS count, COALESCE(SUM(octet_length(to_jsonb(selected)::text)),0)::bigint AS bytes FROM selected
+    `);
+    if (budget.count > 5000 || budget.bytes > 2 * 1024 * 1024) throw new PaperApiError('Analytics exceeds 5,000 trades or 2 MiB of analytics data. Choose a smaller date range.', 413);
+    return tx.$queryRaw<ClosedTrade[]>(selected);
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, timeout: 10000 });
 }
 
 function summarize(items: ClosedTrade[]) {
   const zero = new Prisma.Decimal(0);
-  const netPnl = items.reduce((sum, trade) => sum.plus(trade.realizedPnl), zero);
-  const grossProfit = items.reduce(
-    (sum, trade) => (trade.realizedPnl.gt(0) ? sum.plus(trade.realizedPnl) : sum),
-    zero,
-  );
-  const grossLoss = items.reduce(
-    (sum, trade) => (trade.realizedPnl.lt(0) ? sum.plus(trade.realizedPnl.abs()) : sum),
-    zero,
-  );
-  const wins = items.filter((trade) => trade.realizedPnl.gt(0)).length;
+  let netPnl = zero, grossProfit = zero, grossLoss = zero, sumR = zero;
+  let wins = 0, losses = 0, breakeven = 0, countR = 0;
+  for (const trade of items) {
+    netPnl = netPnl.plus(trade.realizedPnl);
+    if (trade.realizedPnl.gt(0)) { wins++; grossProfit = grossProfit.plus(trade.realizedPnl); }
+    else if (trade.realizedPnl.lt(0)) { losses++; grossLoss = grossLoss.plus(trade.realizedPnl.abs()); }
+    else breakeven++;
+    if (trade.realizedR != null) { countR++; sumR = sumR.plus(trade.realizedR); }
+  }
   return {
-    tradeCount: items.length,
-    wins,
-    losses: items.filter((trade) => trade.realizedPnl.lt(0)).length,
-    breakeven: items.filter((trade) => trade.realizedPnl.isZero()).length,
+    tradeCount: items.length, wins, losses, breakeven,
     winRate: items.length ? new Prisma.Decimal(wins).div(items.length).mul(100) : zero,
-    netPnl,
-    grossProfit,
-    grossLoss,
+    netPnl, grossProfit, grossLoss,
     profitFactor: grossLoss.isZero() ? null : grossProfit.div(grossLoss),
     expectancy: items.length ? netPnl.div(items.length) : zero,
-    averageR: (() => {
-      const withR = items.filter((trade) => trade.realizedR != null);
-      return withR.length
-        ? withR.reduce((sum, trade) => sum.plus(trade.realizedR!), zero).div(withR.length)
-        : null;
-    })(),
+    averageR: countR ? sumR.div(countR) : null,
   };
 }
 
@@ -58,7 +59,8 @@ function breakdown(items: ClosedTrade[], key: (trade: ClosedTrade) => string | n
   const groups = new Map<string, ClosedTrade[]>();
   for (const trade of items) {
     const label = key(trade) || 'Uncategorized';
-    groups.set(label, [...(groups.get(label) ?? []), trade]);
+    const group = groups.get(label);
+    if (group) group.push(trade); else groups.set(label, [trade]);
   }
   return [...groups.entries()]
     .map(([label, trades]) => ({ label, ...summarize(trades) }))
@@ -70,19 +72,13 @@ function multiBreakdown(items: ClosedTrade[], keys: (trade: ClosedTrade) => stri
   for (const trade of items) {
     const labels = [...new Set(keys(trade).filter(Boolean))];
     for (const label of labels.length > 0 ? labels : ['Uncategorized']) {
-      groups.set(label, [...(groups.get(label) ?? []), trade]);
+      const group = groups.get(label);
+      if (group) group.push(trade); else groups.set(label, [trade]);
     }
   }
   return [...groups.entries()]
     .map(([label, trades]) => ({ label, ...summarize(trades) }))
     .sort((a, b) => b.tradeCount - a.tradeCount || a.label.localeCompare(b.label));
-}
-
-function regimeLabel(trade: ClosedTrade): string | null {
-  const snapshot = trade.regimeSnapshot;
-  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return null;
-  const value = (snapshot as Record<string, unknown>).regime;
-  return typeof value === 'string' ? value : null;
 }
 
 function holdingTimeLabel(trade: ClosedTrade): string {
@@ -98,6 +94,8 @@ function holdingTimeLabel(trade: ClosedTrade): string {
 export async function GET(request: Request) {
   const userId = await requirePaperUser();
   if (userId instanceof NextResponse) return userId;
+  const limited = workRateLimit(userId, 'paperRead');
+  if (limited) return limited;
   try {
     const url = new URL(request.url);
     const from = optionalDate(url.searchParams.get('from'), 'from');
@@ -116,7 +114,8 @@ export async function GET(request: Request) {
     const calendarMap = new Map<string, ClosedTrade[]>();
     for (const trade of trades) {
       const date = trade.closedAt!.toISOString().slice(0, 10);
-      calendarMap.set(date, [...(calendarMap.get(date) ?? []), trade]);
+      const day = calendarMap.get(date);
+      if (day) day.push(trade); else calendarMap.set(date, [trade]);
     }
     const calendar = [...calendarMap.entries()].map(([date, dayTrades]) => ({
       date,
@@ -162,7 +161,7 @@ export async function GET(request: Request) {
       breakdowns: {
         setup: breakdown(trades, (trade) => trade.setupTag),
         strategy: breakdown(trades, (trade) => trade.strategyTag),
-        regime: breakdown(trades, regimeLabel),
+        regime: breakdown(trades, trade => trade.regime),
         symbol: breakdown(trades, (trade) => trade.symbol),
         side: breakdown(trades, (trade) => trade.side),
         weekday: breakdown(trades, (trade) =>

@@ -13,6 +13,7 @@ import { emptyDeskResults, packDeskResults } from '@/lib/desk/report';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
 import { DESK_RAW_ANALYST_MAX, DeskRequestError, readDeskLaunchJson } from '@/lib/desk/limits';
+import { checkpointBusyResponse } from '@/lib/desk/checkpoint-admission';
 
 const createDeskRunSchema = z
   .object({
@@ -139,6 +140,8 @@ async function POSTHandler(req: NextRequest) {
       return NextResponse.json(started ?? run, { status: 201 });
     });
   } catch (error) {
+    const busy = checkpointBusyResponse(error);
+    if (busy) return busy;
     return NextResponse.json({ error: error instanceof DeskCheckpointConflict ? error.message : 'Desk launch coordination failed; retry.' }, { status: error instanceof DeskCheckpointConflict ? error.status : 503 });
   }
 }

@@ -3,6 +3,7 @@ export const dynamic = 'force-dynamic';
 
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
+import { workRateLimit } from '@/lib/security/work-rate-limit';
 import {
   journalError,
   journalJson,
@@ -35,6 +36,8 @@ export async function GET() {
 async function POSTHandler(request: Request) {
   const userId = await requireJournalUser();
   if (userId instanceof NextResponse) return userId;
+  const limited = workRateLimit(userId, 'review');
+  if (limited) return limited;
   try {
     const body = await readJsonObject(request);
     const reviewType = String(body.reviewType ?? body.periodType ?? 'DAY').toUpperCase();
@@ -42,7 +45,8 @@ async function POSTHandler(request: Request) {
     const periodStart = requiredDate(body.periodStart, 'periodStart');
     periodStart.setUTCHours(0, 0, 0, 0);
 
-    const closedInPeriod = await prisma.personalTrade.findMany({
+    // One statement gives totals/count a consistent snapshot without loading trades.
+    const closedInPeriod = await prisma.personalTrade.aggregate({
       where: {
         userId,
         status: 'CLOSED',
@@ -53,8 +57,10 @@ async function POSTHandler(request: Request) {
           ),
         },
       },
+      _sum: { realizedPnl: true },
+      _count: { _all: true },
     });
-    const netPnl = closedInPeriod.reduce((sum, trade) => sum + Number(trade.realizedPnl ?? 0), 0);
+    const netPnl = closedInPeriod._sum.realizedPnl ?? 0;
 
     const review = await prisma.personalReview.upsert({
       where: {
@@ -73,7 +79,7 @@ async function POSTHandler(request: Request) {
         whatToImprove: optionalString(body.whatToImprove, 'whatToImprove'),
         focusNext: optionalString(body.focusNext, 'focusNext'),
         netPnl,
-        tradeCount: closedInPeriod.length,
+        tradeCount: closedInPeriod._count._all,
       },
       update: {
         grade: body.grade == null || body.grade === '' ? null : Number(body.grade),
@@ -81,7 +87,7 @@ async function POSTHandler(request: Request) {
         whatToImprove: optionalString(body.whatToImprove, 'whatToImprove'),
         focusNext: optionalString(body.focusNext, 'focusNext'),
         netPnl,
-        tradeCount: closedInPeriod.length,
+        tradeCount: closedInPeriod._count._all,
       },
     });
 

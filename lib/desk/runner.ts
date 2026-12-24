@@ -17,12 +17,17 @@ import { isDeskDate, isDeskTicker, parseDeskDepth, type DeskRunStatus, type Desk
 import { prisma } from '@/lib/prisma';
 import { DESK_RECONCILE_FRESH_MS } from './limits';
 import { runtimeEnv } from '@/lib/subprocess-env';
+import { acquireCheckpointSlot, CHECKPOINT_LIMITS } from './checkpoint-admission';
+import { readLegacyJson, LEGACY_REPORT_LIMITS, LEGACY_REPORT_TOO_LARGE, type LegacyReadBudget } from './legacy-report';
+import { boundedDeskResults, DESK_REPORT_LIMITS, jsonBytes, REPORT_LIMIT_MESSAGE } from './report-limits';
+import { readDeskRunForDisplay } from './report-store';
+import { acquireProcessSlot } from '@/lib/security/process-admission';
 import { aggregateDeskResults, curateDeskState, deskRunResults, emptyDeskResults, hasDeskResults, isAvailableDeskResult, packDeskResults, parseDeskSignalText, type DeskResultRun } from './report';
 
 const SCRIPT = path.join(process.cwd(), 'scripts', 'desk_supervisor.py');
 const TRADINGAGENTS_DIR = path.join(process.cwd(), 'TradingAgents');
 const DEFAULT_OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
-const DEFAULT_DEEP_MODEL = 'anthropic/claude-haiku-5.5';
+const DEFAULT_DEEP_MODEL = 'google/gemini-4-hydrogen';
 const DEFAULT_QUICK_MODEL = 'deepseek/deepseek-v4.1-flash';
 
 /** Same existsSync candidate loop as lib/python-runner.ts, pointed at TradingAgents/.venv. */
@@ -168,16 +173,19 @@ export async function startDeskRun(input: StartDeskRunInput): Promise<void> {
     TRADINGAGENTS_MEMORY_LOG_PATH: memoryLogPath,
     TRADINGAGENTS_CHECKPOINT_ENABLED: input.checkpoint ? 'true' : 'false',
   };
-  let child: ChildProcess;
+  let child: ChildProcess | undefined;
+  const releaseProcess = acquireProcessSlot('supervisors');
   try {
     child = spawn(python, [SCRIPT, 'run', resultsDir], {
       cwd: process.cwd(), env, detached: true, windowsHide: true, stdio: 'ignore',
     });
+    child.once('close', releaseProcess);
     // Never retain a key in an exit listener or an unhandled async callback.
     child.on('error', () => {});
     await waitForSpawn(child);
     child.unref();
   } catch {
+    if (!child) releaseProcess();
     throw new Error('Desk supervisor failed to start');
   }
 }
@@ -200,12 +208,22 @@ export type DeskCheckpointControl = <T = unknown>(request: Record<string, unknow
  * No PID-based ownership or time-expiring locks. A broken launch lease fails closed.
  */
 export async function withDeskCheckpointControl<T>(userId: string, work: (control: DeskCheckpointControl) => Promise<T>): Promise<T> {
-  validateDeskArtifactPaths(userId);
-  const userDir = path.dirname(deskCacheDir(userId));
-  fs.mkdirSync(userDir, { recursive: true });
-  const child = spawn(getDeskPythonExecutable(), [path.join(process.cwd(), 'scripts', 'desk_checkpoint.py'), userDir], {
-    cwd: process.cwd(), env: runtimeEnv(), windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
-  });
+  const releaseSlot = acquireCheckpointSlot(userId);
+  let releaseProcess: (() => void) | undefined;
+  let child: ChildProcess;
+  try {
+    releaseProcess = acquireProcessSlot('helpers');
+    validateDeskArtifactPaths(userId);
+    const userDir = path.dirname(deskCacheDir(userId));
+    fs.mkdirSync(userDir, { recursive: true });
+    child = spawn(getDeskPythonExecutable(), [path.join(process.cwd(), 'scripts', 'desk_checkpoint.py'), userDir], {
+      cwd: process.cwd(), env: runtimeEnv(), windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
+    });
+  } catch (error) {
+    releaseProcess?.();
+    releaseSlot();
+    throw error;
+  }
   let pending: { resolve: (value: any) => void; reject: (error: Error) => void } | undefined;
   let buffer = '';
   let failed: Error | undefined;
@@ -213,12 +231,25 @@ export async function withDeskCheckpointControl<T>(userId: string, work: (contro
     failed = new DeskCheckpointConflict('Checkpoint coordination unavailable or busy; retry.');
     pending?.reject(failed); pending = undefined;
   };
+  let closed = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let shutdownTimer: ReturnType<typeof setTimeout> | undefined;
+  const closedPromise = new Promise<void>(resolve => child.once('close', () => {
+    closed = true;
+    clearTimeout(timer);
+    clearTimeout(shutdownTimer);
+    fail();
+    releaseSlot();
+    releaseProcess?.();
+    resolve();
+  }));
   child.once('error', fail);
   child.once('exit', fail);
   child.stdin?.on('error', fail);
   child.stdout?.on('data', data => {
+    if (failed) return;
     buffer += data.toString('utf8');
-    if (buffer.length > 2 * 1024 * 1024) { fail(); child.kill(); return; }
+    if (buffer.length > 2 * 1024 * 1024) { fail(); child.kill('SIGKILL'); return; }
     let newline: number;
     while ((newline = buffer.indexOf('\n')) >= 0) {
       const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
@@ -235,19 +266,26 @@ export async function withDeskCheckpointControl<T>(userId: string, work: (contro
   });
   const request: DeskCheckpointControl = async command => {
     const response = receive();
-    if (!failed) child.stdin?.write(`${JSON.stringify(command)}\n`);
+    try { if (!failed) child.stdin?.write(`${JSON.stringify(command)}\n`); } catch { fail(); }
     return (await response).result;
   };
   // Helper startup/imports may take several seconds on cold Windows storage.
-  const timer = setTimeout(() => { fail(); child.kill(); }, 60_000);
+  timer = setTimeout(() => { fail(); child.kill('SIGKILL'); }, CHECKPOINT_LIMITS.timeoutMs);
   try {
     await receive();
     const result = await work(request);
     await request({ command: 'release' });
     return result;
   } finally {
-    clearTimeout(timer);
-    child.stdin?.end();
+    if (!closed) {
+      // EOF preserves Python's fail-closed reservation behavior on callback
+      // failure. Do not synthesize a successful release or remove fences here.
+      shutdownTimer = setTimeout(() => { if (!closed) child.kill('SIGKILL'); }, CHECKPOINT_LIMITS.shutdownGraceMs);
+      try { child.stdin?.end(); } catch { fail(); }
+    }
+    // Neither HTTP disconnect nor an early error may free a live child's slot.
+    // Await close so a following request cannot race the previous OS lock.
+    await closedPromise;
   }
 }
 
@@ -259,21 +297,32 @@ type DurableSnapshot = {
 
 /** A short keyless helper checks OS ownership locks, never a persisted PID. */
 async function deskControl(resultsDir: string, command: 'snapshot' | 'cancel'): Promise<DurableSnapshot | null> {
+  const releaseProcess = acquireProcessSlot(command === 'cancel' ? 'controls' : 'observations');
   return new Promise((resolve, reject) => {
-    const child = spawn(getDeskPythonExecutable(), [SCRIPT, command, resultsDir], {
+    let child: ChildProcess;
+    try { child = spawn(getDeskPythonExecutable(), [SCRIPT, command, resultsDir], {
       cwd: process.cwd(), env: runtimeEnv(), windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    let output = '';
-    const timer = setTimeout(() => { child.kill(); reject(new Error('Desk supervision control timed out; retry')); }, 10_000);
+    }); } catch (error) { releaseProcess(); reject(error); return; }
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    let overflow = false;
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('Desk supervision control timed out; retry')); }, 10_000);
     child.stdout?.on('data', data => {
-      output += data.toString('utf8');
-      if (output.length > 32 * 1024 * 1024) { child.kill(); }
+      if (overflow) return;
+      const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      bytes += chunk.length;
+      if (bytes > DESK_REPORT_LIMITS.snapshotBytes) {
+        overflow = true; chunks.length = 0; child.kill('SIGKILL'); return;
+      }
+      chunks.push(chunk);
     });
     child.once('error', () => { clearTimeout(timer); reject(new Error('Desk supervision control unavailable')); });
     child.once('close', code => {
+      releaseProcess();
       clearTimeout(timer);
+      if (overflow) { reject(new Error(REPORT_LIMIT_MESSAGE)); return; }
       if (code !== 0) { reject(new Error('Desk supervision control unavailable; retry')); return; }
-      try { resolve(JSON.parse(output)); } catch { reject(new Error('Invalid Desk supervision response')); }
+      try { resolve(JSON.parse(Buffer.concat(chunks, bytes).toString('utf8'))); } catch { reject(new Error('Invalid Desk supervision response')); }
     });
   });
 }
@@ -297,16 +346,18 @@ async function applySnapshot(runId: string, userId: string, snapshot: DurableSna
     // still cannot regress, and the DB terminal guard makes retries idempotent.
     if (cursor && cursor.revision >= snapshot.revision && !isTerminalDeskStatus(snapshot.status)) return null;
     // A corrupt state recovery never removes already reconciled completed reports.
-    const results = snapshot.results.map((row, index) => isAvailableDeskResult(previous[index]) ? previous[index] : {
+    const results = boundedDeskResults(snapshot.results.map((row, index) => isAvailableDeskResult(previous[index]) ? previous[index] : {
       ...row, finalState: curateDeskState(row.finalState),
-    });
+    }));
     const terminal = isTerminalDeskStatus(snapshot.status);
-    if ((snapshot.status === 'completed' || snapshot.status === 'review') && !results.every(isAvailableDeskResult)) {
+    if ((snapshot.status === 'completed' || snapshot.status === 'review') && !results.every(row => isAvailableDeskResult(row) || row.status === 'unavailable')) {
       throw new Error('Incomplete Desk completion snapshot');
     }
-    const aggregate = snapshot.status === 'completed' || snapshot.status === 'review' ? aggregateDeskResults(results) : null;
+    const unavailable = results.some(row => row.status === 'unavailable');
+    const aggregate = snapshot.status === 'completed' || snapshot.status === 'review'
+      ? unavailable ? { status: 'review', signal: 'REVIEW' } : aggregateDeskResults(results) : null;
     return { status: aggregate?.status ?? snapshot.status, signal: aggregate?.signal ?? null,
-      activeTicker: snapshot.activeTicker, error: snapshot.error,
+      activeTicker: snapshot.activeTicker, error: unavailable ? REPORT_LIMIT_MESSAGE : snapshot.error,
       finishedAt: terminal && snapshot.finishedAt ? new Date(snapshot.finishedAt) : null,
       finalState: { ...packDeskResults(results), deskLifecycle: { jobId: snapshot.jobId, revision: snapshot.revision } } as Prisma.InputJsonValue };
   });
@@ -316,7 +367,7 @@ export async function cancelDeskRun(runId: string, userId: string) {
   const key = reconciliationKey(runId, userId);
   reconciliations.delete(key);
   try {
-    const run = await prisma.deskRun.findFirst({ where: { id: runId, userId } });
+    const run = await readDeskRunForDisplay(runId, userId);
     if (!run) return null;
     if (run.status !== 'queued' && run.status !== 'running') return run;
     validateDeskArtifactPaths(userId, runId);
@@ -328,7 +379,7 @@ export async function cancelDeskRun(runId: string, userId: string) {
     if (snapshot) await applySnapshot(runId, userId, snapshot);
     else await finishDeskRun(runId, userId, 'cancelled',
       'Cancellation recorded; no valid supervisor snapshot was available to confirm process shutdown. Legacy PID files were not signalled.');
-    return prisma.deskRun.findFirst({ where: { id: runId, userId } });
+    return readDeskRunForDisplay(runId, userId);
   } finally {
     // A pre-cancel reader cannot republish freshness after cancellation or failure.
     reconciliations.delete(key);
@@ -360,7 +411,7 @@ export function finalizeDeskRun(runId: string, userId: string, _extraSecrets: st
 }
 
 async function reconcileDeskRun(runId: string, userId: string): Promise<void> {
-  const run = await prisma.deskRun.findFirst({ where: { id: runId, userId } });
+  const run = await prisma.deskRun.findFirst({ where: { id: runId, userId }, select: { id: true, status: true, createdAt: true } });
   if (!run || (run.status !== 'queued' && run.status !== 'running')) return;
   validateDeskArtifactPaths(userId, runId);
   const directory = deskResultsDir(userId, runId);
@@ -389,11 +440,12 @@ function waitForSpawn(child: ChildProcess): Promise<void> {
   });
 }
 
-function readOutFile(outPath: string): { signal?: string; finalState?: unknown } | null {
+function readOutFile(outPath: string, budget: LegacyReadBudget): { signal?: string; finalState?: unknown } | typeof LEGACY_REPORT_TOO_LARGE | null {
   if (!fs.existsSync(outPath)) return null;
   try {
     assertNoSymlinks(outPath);
-    const parsed: unknown = JSON.parse(fs.readFileSync(outPath, 'utf8'));
+    const parsed = readLegacyJson(outPath, budget);
+    if (parsed === LEGACY_REPORT_TOO_LARGE) return parsed;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     const row = parsed as { signal?: unknown; finalState?: unknown };
     return {
@@ -445,13 +497,23 @@ export function hydrateDeskRun<T extends DeskResultRun & { id: string; userId: s
   validateDeskArtifactPaths(run.userId, run.id);
   const results = deskRunResults(run);
   const root = deskResultsDir(run.userId, run.id);
+  const budget = { remaining: LEGACY_REPORT_LIMITS.runBytes };
   for (let index = 0; index < results.length; index += 1) {
     const ticker = results[index].ticker;
     if (!isDeskTicker(ticker)) continue;
-    const archived = readOutFile(path.join(root, `out-${ticker}.json`));
-    const current = run.activeTicker === ticker || run.tickers.length === 1 ? readOutFile(deskOutPath(root)) : null;
-    const out = archived && validTickerOutput(archived, ticker, run.asOf) ? archived
-      : current && validTickerOutput(current, ticker, run.asOf) ? current : null;
+    const archived = readOutFile(path.join(root, `out-${ticker}.json`), budget);
+    const archiveValid = archived && archived !== LEGACY_REPORT_TOO_LARGE && validTickerOutput(archived, ticker, run.asOf);
+    const current = archived !== LEGACY_REPORT_TOO_LARGE && !archiveValid && (run.activeTicker === ticker || run.tickers.length === 1)
+      ? readOutFile(deskOutPath(root), budget) : null;
+    if (archived === LEGACY_REPORT_TOO_LARGE || current === LEGACY_REPORT_TOO_LARGE) {
+      const previous = results[index];
+      results[index] = { ...previous,
+        ...(isAvailableDeskResult(previous) ? {} : { status: 'unavailable' as const, finalState: null }),
+        error: 'Legacy report exceeds the display byte limit (4 MiB per file / 12 MiB per run). Original files are retained; this report was not fully loaded.',
+      };
+      continue;
+    }
+    const out = archiveValid ? archived : current && validTickerOutput(current, ticker, run.asOf) ? current : null;
     if (!out) continue;
     const signal = parseDeskSignalText(out.signal) ?? 'REVIEW';
     results[index] = { ...results[index], signal, status: signal === 'REVIEW' ? 'review' : 'completed',
@@ -466,12 +528,14 @@ async function updateDeskResults(
   change: (run: NonNullable<Awaited<ReturnType<typeof prisma.deskRun.findFirst>>>, results: DeskTickerResult[]) => Prisma.DeskRunUpdateManyMutationInput | null,
 ): Promise<boolean> {
   for (let attempt = 0; attempt < 8; attempt += 1) {
-    const run = await prisma.deskRun.findFirst({ where: { id: runId, userId } });
+    const run = await readDeskRunForDisplay(runId, userId);
     if (!run) return false;
-    const results = hasDeskResults(run.finalState) ? deskRunResults(run)
+    const results = run.reportOversized ? emptyDeskResults(run.tickers).map(row => ({ ...row, status: 'unavailable' as const, error: REPORT_LIMIT_MESSAGE }))
+      : hasDeskResults(run.finalState) ? deskRunResults(run)
       : run.status === 'queued' ? emptyDeskResults(run.tickers) : deskRunResults(hydrateDeskRun(run));
     const data = change(run, results);
     if (!data) return false;
+    if (data.finalState && jsonBytes(data.finalState) > DESK_REPORT_LIMITS.storedBytes) throw new Error(REPORT_LIMIT_MESSAGE);
     const updated = await prisma.deskRun.updateMany({ where: { id: runId, userId, updatedAt: run.updatedAt, status: run.status },
       data: { ...data, updatedAt: new Date(Math.max(Date.now(), run.updatedAt.getTime() + 1)) } });
     if (updated.count) return true;

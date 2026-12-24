@@ -1,3 +1,4 @@
+vi.mock('@/lib/security/process-admission', async original => ({ ...await original<typeof import('@/lib/security/process-admission')>(), acquireProcessSlot: mocks.admit }));
 import { EventEmitter } from 'events';
 import { PassThrough } from 'stream';
 import fs from 'fs';
@@ -10,10 +11,12 @@ import { deskRunResults, emptyDeskResults, packDeskResults } from './report';
 import { NextRequest } from 'next/server';
 import { GET as detail } from '../../app/api/desk/runs/[id]/route';
 
-const mocks = vi.hoisted(() => ({ spawn: vi.fn(), findFirst: vi.fn(), findMany: vi.fn(), updateMany: vi.fn(), auth: vi.fn() }));
+const mocks = vi.hoisted(() => ({ admit: vi.fn(), spawn: vi.fn(), findFirst: vi.fn(), findMany: vi.fn(), updateMany: vi.fn(), auth: vi.fn() }));
 vi.mock('@/lib/desk/access', () => ({ requireDeskAccess: mocks.auth }));
 vi.mock('child_process', () => ({ spawn: mocks.spawn }));
 vi.mock('@/lib/prisma', () => ({ prisma: { deskRun: { findFirst: mocks.findFirst, findMany: mocks.findMany, updateMany: mocks.updateMany } } }));
+// Query byte/scoping behavior is covered separately in report-store.test.ts.
+vi.mock('@/lib/desk/report-store', () => ({ readDeskRunForDisplay: (id: string, userId: string) => mocks.findFirst({ where: { id, userId } }) }));
 let root: string;
 let row: any;
 let snapshot: any;
@@ -29,6 +32,7 @@ const dir = () => path.join(root, input.userId, input.id);
 
 beforeEach(() => {
   vi.resetAllMocks();
+  mocks.admit.mockImplementation(() => () => {});
   clock = 0; vi.spyOn(performance, 'now').mockImplementation(() => clock);
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'desk-multi-'));
   vi.stubEnv('DESK_DATA_ROOT', root);
@@ -200,6 +204,12 @@ describe('durable reconciliation preserves desk-8 results', () => {
     snapshot.results = emptyDeskResults(input.tickers);
     await finalizeDeskRun(input.id, input.userId);
     expect(row.status).toBe('failed'); expect(deskRunResults(row)[0].status).toBe('completed');
+  });
+  it('routes snapshots to observation capacity and cancellation to reserved control capacity', async () => {
+    await finalizeDeskRun(input.id,input.userId);
+    expect(mocks.admit).toHaveBeenLastCalledWith('observations');
+    await cancelDeskRun(input.id,input.userId);
+    expect(mocks.admit).toHaveBeenLastCalledWith('controls');
   });
   it('scope checks precede every control subprocess', async () => {
     await finalizeDeskRun(input.id, 'another-user');

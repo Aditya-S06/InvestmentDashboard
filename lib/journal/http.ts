@@ -15,7 +15,7 @@ export class JournalApiError extends Error {
   }
 }
 
-const fail = (message: string) => new JournalApiError(message);
+const fail = (message: string, status = 400) => new JournalApiError(message, status);
 
 export async function requireJournalUser(): Promise<string | NextResponse> {
   const auth = await requireUser();

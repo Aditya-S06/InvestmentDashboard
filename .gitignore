@@ -104,7 +104,9 @@ home/
 *.md
 **/*.md
 
-# Explicitly allow only README, AGENTS, and project instructions markdown files
+# Allow the two deployment guides and project instruction files
+!/docs/google-cloud-deployment.md
+!/docs/oracle-release-workflow.md
 !README.md
 !readme.md
 !AGENTS.md
@@ -155,3 +157,8 @@ secrets.json
 # Committed data-compliance docs (D0 lane classification).
 !docs/market-data-lanes.md
 !docs/identity-hardening.md
+!docs/security-capacity.md
+!docs/security-deployment-verification.md
+
+# Local onboarding notes for other development environments
+/context/

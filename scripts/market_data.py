@@ -2,7 +2,7 @@
 import sys
 import json
 import math
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 try:
@@ -20,6 +20,26 @@ def safe_float(val, default=0.0):
         return float(val)
     except:
         return default
+
+def optional_float(val):
+    """A finite float, or None. Missing data must never look like a real reading."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        number = float(val)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+def quote_time(info):
+    """Time of the quote itself as reported by Yahoo, not the time we fetched it."""
+    seconds = optional_float(info.get("regularMarketTime"))
+    if seconds is None or seconds <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return None
 
 def safe_str(val, default=""):
     return str(val) if val is not None else default
@@ -44,34 +64,78 @@ def _quote_from_info(symbol, info):
             "volume": safe_float(info.get("volume") or info.get("regularMarketVolume")),
             "avgVolume": safe_float(info.get("averageVolume")),
             "marketCap": safe_float(info.get("marketCap")),
-            "beta": safe_float(info.get("beta"), 1.0),
-            "debtToEquity": safe_float(info.get("debtToEquity")),
-            "trailingPE": safe_float(info.get("trailingPE")),
-            "forwardPE": safe_float(info.get("forwardPE")),
+            "beta": optional_float(info.get("beta")),
+            "debtToEquity": optional_float(info.get("debtToEquity")),
+            "trailingPE": optional_float(info.get("trailingPE")),
+            "forwardPE": optional_float(info.get("forwardPE")),
             "dividendYield": safe_float(info.get("dividendYield")),
             "fiftyTwoWeekHigh": safe_float(info.get("fiftyTwoWeekHigh")),
             "fiftyTwoWeekLow": safe_float(info.get("fiftyTwoWeekLow")),
             "sector": safe_str(info.get("sector")),
             "industry": safe_str(info.get("industry")),
             "currency": safe_str(info.get("currency"), "USD"),
+            "asOf": quote_time(info),
         }
-        
+
         # Calculate change
         if result["price"] > 0 and result["previousClose"] > 0:
             result["change"] = result["price"] - result["previousClose"]
             result["changePercent"] = (result["change"] / result["previousClose"]) * 100
         else:
-            result["change"] = 0
-            result["changePercent"] = 0
+            result["change"] = None
+            result["changePercent"] = None
 
         return result
     except Exception as e:
         return {"symbol": symbol.upper(), "error": str(e)}
 
+HISTORICAL_PERIODS = frozenset(("1d", "5d", "1mo", "3mo", "6mo", "1y", "2y", "5y", "10y", "ytd"))
+# Keep aligned with lib/market/symbol.ts; includes daily crypto history.
+MAX_HISTORICAL_BARS = 3700
+
+# Separate accounting contract: anchored dates, never an unbounded chart period.
+MAX_ACCOUNTING_DAYS = 18300
+MAX_ACCOUNTING_BARS = 18301
+
+
+def get_historical_range(symbol, start, through):
+    try:
+        first = datetime.strptime(start, "%Y-%m-%d")
+        last = datetime.strptime(through, "%Y-%m-%d")
+        if first.strftime("%Y-%m-%d") != start or last.strftime("%Y-%m-%d") != through:
+            raise ValueError()
+        if first > last or last.date() > datetime.utcnow().date() or (last - first).days > MAX_ACCOUNTING_DAYS:
+            raise ValueError()
+    except (ValueError, TypeError):
+        return {"error": "Historical accounting range is invalid or exceeds 18,300 days", "code": "ACCOUNTING_RANGE_LIMIT"}
+    try:
+        hist = yf.Ticker(symbol).history(start=start, end=(last + timedelta(days=1)).strftime("%Y-%m-%d"), interval="1d")
+        if len(hist) > MAX_ACCOUNTING_BARS:
+            return {"error": "Historical accounting bar limit exceeded", "code": "ACCOUNTING_BAR_LIMIT"}
+        records = []
+        for date, row in hist.iterrows():
+            day = date.strftime("%Y-%m-%d")
+            if day < start or day > through:
+                return {"error": "Provider returned dates outside the requested interval", "code": "ACCOUNTING_RANGE_UNAVAILABLE"}
+            high, low = safe_float(row.get("High")), safe_float(row.get("Low"))
+            if not math.isfinite(high) or not math.isfinite(low) or low <= 0 or high < low:
+                return {"error": "Provider returned invalid price bars", "code": "ACCOUNTING_RANGE_UNAVAILABLE"}
+            records.append({"date": day, "high": high, "low": low})
+        return records
+    except Exception:
+        return {"error": "Historical accounting data unavailable", "code": "ACCOUNTING_RANGE_UNAVAILABLE"}
+
+
 def get_historical(symbol, period="6mo"):
+    # Validate before creating the provider client, including direct CLI callers.
+    if period not in HISTORICAL_PERIODS:
+        return {"error": "Unsupported historical period", "code": "HISTORICAL_PERIOD_UNSUPPORTED"}
     try:
         ticker = yf.Ticker(symbol)
-        hist = ticker.history(period=period)
+        hist = ticker.history(period=period, interval="1d")
+        # Check before iterating/serializing; never silently truncate valid history.
+        if len(hist) > MAX_HISTORICAL_BARS:
+            return {"error": "Historical data exceeds the supported bar limit", "code": "HISTORICAL_BAR_LIMIT"}
         if hist.empty:
             return []
         records = []
@@ -88,6 +152,39 @@ def get_historical(symbol, period="6mo"):
     except:
         return []
 
+def rsi_series(close, period: int = 14):
+    """Wilder RSI for each close after the first `period` changes. Every RSI in the app comes from here."""
+    values = [float(v) for v in close if v is not None and math.isfinite(float(v))]
+    if len(values) < period + 1:
+        return []
+    deltas = [b - a for a, b in zip(values, values[1:])]
+    avg_gain = sum(max(d, 0) for d in deltas[:period]) / period
+    avg_loss = sum(max(-d, 0) for d in deltas[:period]) / period
+
+    def rsi():
+        if avg_gain == 0 and avg_loss == 0:
+            return 50.0  # no movement at all
+        return 100 * avg_gain / (avg_gain + avg_loss)
+
+    series = [rsi()]
+    for delta in deltas[period:]:
+        avg_gain = (avg_gain * (period - 1) + max(delta, 0)) / period
+        avg_loss = (avg_loss * (period - 1) + max(-delta, 0)) / period
+        series.append(rsi())
+    return series
+
+# Smaller RSI differences between two highs are treated as noise.
+DIVERGENCE_MIN_RSI_DROP = 2.0
+
+def bearish_divergence(closes, rsi) -> bool:
+    """Price set a higher high in the last 10 sessions than in the 10 before, on a lower RSI."""
+    if len(closes) < 20 or len(rsi) < 20:
+        return False
+    prices, strength = list(closes)[-20:], list(rsi)[-20:]
+    prior = max(range(10), key=lambda i: prices[i])
+    recent = max(range(10, 20), key=lambda i: prices[i])
+    return prices[recent] > prices[prior] and strength[recent] <= strength[prior] - DIVERGENCE_MIN_RSI_DROP
+
 def compute_technical_indicators(hist: pd.DataFrame) -> Dict[str, Any]:
     """Robust technical state for AI insights. Returns None on insufficient history."""
     if hist.empty or len(hist) < 20:
@@ -95,11 +192,7 @@ def compute_technical_indicators(hist: pd.DataFrame) -> Dict[str, Any]:
 
     close = hist["Close"].astype(float)
 
-    delta = close.diff()
-    gain = delta.where(delta > 0, 0.0).rolling(14).mean()
-    loss = (-delta.where(delta < 0, 0.0)).rolling(14).mean()
-    rs = gain / loss.replace(0, np.nan)
-    rsi = (100 - (100 / (1 + rs))).iloc[-1]
+    rsi = compute_rsi_14(hist)
 
     ema12 = close.ewm(span=12, adjust=False).mean()
     ema26 = close.ewm(span=26, adjust=False).mean()
@@ -118,7 +211,7 @@ def compute_technical_indicators(hist: pd.DataFrame) -> Dict[str, Any]:
     above_sma50 = bool(close.iloc[-1] > sma50) if sma50 is not None and pd.notna(sma50) else None
 
     return {
-        "rsi_14": round(float(rsi), 1) if pd.notna(rsi) else None,
+        "rsi_14": round(rsi, 1) if rsi is not None else None,
         "macd_histogram": round(float(macd_hist), 4) if pd.notna(macd_hist) else None,
         "bollinger_pct_b": round(float(bb_pos), 2) if pd.notna(bb_pos) else None,
         "above_sma50": above_sma50,
@@ -167,16 +260,11 @@ def simple_statistical_forecast(hist: pd.DataFrame, horizon_days: int = 5) -> Di
     }
 
 def compute_rsi_14(hist: pd.DataFrame) -> Optional[float]:
-    """RSI(14) on close. Returns None on insufficient bars."""
-    if hist.empty or len(hist) < 15:
+    """Latest Wilder RSI(14) on close. Returns None on insufficient bars."""
+    if hist.empty:
         return None
-    close = hist["Close"].astype(float)
-    delta = close.diff()
-    gain = delta.where(delta > 0, 0.0).rolling(14).mean()
-    loss = (-delta.where(delta < 0, 0.0)).rolling(14).mean()
-    rs = gain / loss.replace(0, np.nan)
-    rsi = (100 - (100 / (1 + rs))).iloc[-1]
-    return float(rsi) if pd.notna(rsi) else None
+    series = rsi_series(hist["Close"])
+    return series[-1] if series else None
 
 def compute_atr(df: pd.DataFrame, period: int = 14) -> Optional[float]:
     """Average True Range (simple). Returns None if < period+1 bars.
@@ -349,7 +437,7 @@ def get_news(symbol):
             publisher = content.get("provider", {}).get("displayName") or item.get("publisher", "Unknown")
             link = content.get("canonicalUrl", {}).get("url") or item.get("link", "")
             pub_date = content.get("pubDate") or item.get("providerPublishTime", "")
-            
+
             # Determine credibility
             source_lower = publisher.lower() if publisher else ""
             link_lower = link.lower() if link else ""
@@ -362,7 +450,7 @@ def get_news(symbol):
                 credibility = "High"
             elif credibility == "Low" and any(kw in source_lower for kw in ["seeking", "motley", "benzinga", "yahoo", "insider"]):
                 credibility = "Medium"
-            
+
             results.append({
                 "title": title,
                 "publisher": publisher,
@@ -374,38 +462,20 @@ def get_news(symbol):
     except:
         return []
 
-def compute_technicals(symbol):
+NO_TECHNICALS = {"rsi": None, "macd": None, "macdSignal": None, "macdHist": None, "macdHistory": [], "signals": []}
+
+def compute_technicals(symbol, hist=None):
     """Compute RSI, MACD, and detect divergence signals"""
     try:
-        ticker = yf.Ticker(symbol)
-        hist = ticker.history(period="3mo")
-        if hist.empty or len(hist) < 30:
-            return {"rsi": 50, "macd": 0, "macdSignal": 0, "macdHist": 0, "signals": []}
-        
-        closes = hist["Close"].values
-        
-        # RSI (14-day)
-        deltas = [closes[i] - closes[i-1] for i in range(1, len(closes))]
-        gains = [d if d > 0 else 0 for d in deltas]
-        losses = [-d if d < 0 else 0 for d in deltas]
-        
-        period = 14
-        if len(gains) < period:
-            avg_gain = sum(gains) / max(len(gains), 1)
-            avg_loss = sum(losses) / max(len(losses), 1)
-        else:
-            avg_gain = sum(gains[:period]) / period
-            avg_loss = sum(losses[:period]) / period
-            for i in range(period, len(gains)):
-                avg_gain = (avg_gain * (period - 1) + gains[i]) / period
-                avg_loss = (avg_loss * (period - 1) + losses[i]) / period
-        
-        if avg_loss == 0:
-            rsi = 100
-        else:
-            rs = avg_gain / avg_loss
-            rsi = 100 - (100 / (1 + rs))
-        
+        if hist is None:
+            hist, _ = resolve_history(symbol)
+        closes = [] if hist.empty else [float(v) for v in hist["Close"].dropna()]
+        if len(closes) < 35:  # 26 + 9 sessions before the MACD signal line means anything
+            return dict(NO_TECHNICALS)
+
+        rsi_values = rsi_series(closes)
+        rsi = rsi_values[-1]
+
         # MACD (12, 26, 9)
         def ema(data, span):
             multiplier = 2 / (span + 1)
@@ -413,36 +483,30 @@ def compute_technicals(symbol):
             for i in range(1, len(data)):
                 result.append((data[i] * multiplier) + (result[-1] * (1 - multiplier)))
             return result
-        
+
         ema12 = ema(list(closes), 12)
         ema26 = ema(list(closes), 26)
         macd_line = [ema12[i] - ema26[i] for i in range(len(closes))]
         signal_line = ema(macd_line, 9)
         macd_hist = [macd_line[i] - signal_line[i] for i in range(len(macd_line))]
-        
+
         signals = []
-        
-        # Bearish RSI divergence: price making highs but RSI declining
+
         if rsi > 70:
             signals.append({"type": "warning", "message": "RSI in overbought territory (>70) — historically suggests potential pullback"})
         elif rsi < 30:
             signals.append({"type": "info", "message": "RSI in oversold territory (<30) — historically suggests potential bounce"})
-        
+
         # MACD crossover signals
         if len(macd_hist) >= 2:
             if macd_hist[-1] < 0 and macd_hist[-2] >= 0:
                 signals.append({"type": "warning", "message": "Bearish MACD crossover detected — momentum indicator suggests weakening"})
             elif macd_hist[-1] > 0 and macd_hist[-2] <= 0:
                 signals.append({"type": "info", "message": "Bullish MACD crossover detected — momentum indicator suggests strengthening"})
-        
-        # Check for bearish divergence (simplified)
-        if len(closes) >= 20:
-            price_recent_high = max(closes[-10:])
-            price_prior_high = max(closes[-20:-10])
-            # Get RSI values for both periods
-            if price_recent_high > price_prior_high and rsi < 60:
-                signals.append({"type": "warning", "message": "Potential bearish divergence: price making new highs while RSI declining"})
-        
+
+        if bearish_divergence(closes, rsi_values):
+            signals.append({"type": "warning", "message": "Potential bearish divergence: price made a higher high while RSI made a lower high"})
+
         return {
             "rsi": round(rsi, 2),
             "macd": round(macd_line[-1], 4),
@@ -452,7 +516,15 @@ def compute_technicals(symbol):
             "signals": signals,
         }
     except Exception as e:
-        return {"rsi": 50, "macd": 0, "macdSignal": 0, "macdHist": 0, "signals": [], "error": str(e)}
+        return {**NO_TECHNICALS, "error": str(e)}
+
+def weighted_score(parts):
+    """Weighted 1-100 score over the parts that exist, with their weights rescaled to 1."""
+    present = [(value, weight) for value, weight in parts if value is not None]
+    total = sum(weight for _, weight in present)
+    return max(1, min(100, round(sum(value * weight for value, weight in present) / total)))
+
+NO_SENTIMENT = {"score": None, "label": "Unavailable", "components": {}}
 
 def compute_sentiment(symbol):
     """Compute Fear/Greed score using momentum, volume, volatility, and news keywords"""
@@ -465,29 +537,29 @@ def compute_sentiment(symbol):
             news = []
         return _sentiment_from(hist, news)
     except Exception as e:
-        return {"score": 50, "label": "Neutral", "components": {}, "error": str(e)}
+        return {**NO_SENTIMENT, "error": str(e)}
 
 def _sentiment_from(hist, news):
     try:
         if hist.empty or len(hist) < 20:
-            return {"score": 50, "label": "Neutral", "components": {}}
-        
+            return dict(NO_SENTIMENT)
+
         closes = hist["Close"].values
         volumes = hist["Volume"].values
-        
+
         # 1. Momentum score (5-day vs 20-day return)
         ret_5d = (closes[-1] / closes[-5] - 1) * 100 if len(closes) >= 5 else 0
         ret_20d = (closes[-1] / closes[-20] - 1) * 100 if len(closes) >= 20 else 0
         momentum = 50 + (ret_5d * 5)  # Scale to 0-100 range
         momentum = max(0, min(100, momentum))
-        
+
         # 2. Volume change ratio
         avg_vol_recent = sum(volumes[-5:]) / 5 if len(volumes) >= 5 else 1
         avg_vol_older = sum(volumes[-20:-5]) / 15 if len(volumes) >= 20 else avg_vol_recent
         vol_ratio = avg_vol_recent / max(avg_vol_older, 1)
         volume_score = 50 + (vol_ratio - 1) * 30
         volume_score = max(0, min(100, volume_score))
-        
+
         # 3. Volatility (recent vs historical)
         if len(closes) >= 20:
             recent_returns = [(closes[i]/closes[i-1] - 1) for i in range(max(1, len(closes)-5), len(closes))]
@@ -498,7 +570,7 @@ def _sentiment_from(hist, news):
             volatility_score = max(0, min(100, 50 - (vol_ratio_score - 1) * 30))
         else:
             volatility_score = 50
-        
+
         # 4. News keyword sentiment (simplified)
         try:
             positive_keywords = ["surge", "rally", "beat", "upgrade", "growth", "bullish", "strong", "record", "boost", "gain", "buy", "outperform"]
@@ -515,17 +587,17 @@ def _sentiment_from(hist, news):
                     if kw in title:
                         neg_count += 1
             total = pos_count + neg_count
-            if total > 0:
+            if not news:
+                news_score = None  # no headlines is missing data, not a neutral mood
+            elif total > 0:
                 news_score = (pos_count / total) * 100
             else:
                 news_score = 50
-        except:
-            news_score = 50
-        
-        # Weighted composite
-        score = (momentum * 0.35) + (volume_score * 0.2) + (volatility_score * 0.2) + (news_score * 0.25)
-        score = max(1, min(100, round(score)))
-        
+        except Exception:
+            news_score = None
+
+        score = weighted_score([(momentum, 0.35), (volume_score, 0.2), (volatility_score, 0.2), (news_score, 0.25)])
+
         if score >= 75:
             label = "Extreme Greed"
         elif score >= 55:
@@ -536,7 +608,7 @@ def _sentiment_from(hist, news):
             label = "Fear"
         else:
             label = "Extreme Fear"
-        
+
         return {
             "score": score,
             "label": label,
@@ -544,121 +616,109 @@ def _sentiment_from(hist, news):
                 "momentum": round(momentum, 1),
                 "volumeChange": round(volume_score, 1),
                 "volatility": round(volatility_score, 1),
-                "newsSentiment": round(news_score, 1),
+                "newsSentiment": None if news_score is None else round(news_score, 1),
             }
         }
     except Exception as e:
-        return {"score": 50, "label": "Neutral", "components": {}, "error": str(e)}
+        return {**NO_SENTIMENT, "error": str(e)}
 
 def compute_risk_score(symbol):
-    """Risk Score from Beta, IV Rank proxy, and D/E ratio"""
+    """Risk score from beta, realized-volatility rank, and D/E ratio"""
     try:
         ticker = yf.Ticker(symbol)
         return _risk_from(ticker.history(period="1y"), ticker.info or {})
     except Exception as e:
-        return {"score": 50, "components": {}, "error": str(e)}
+        return {"score": None, "components": {}, "error": str(e)}
 
 def _risk_from(hist, info):
     try:
         # Beta component (0-100, higher beta = higher risk)
-        beta = safe_float(info.get("beta"), 1.0)
-        beta_score = min(100, max(0, (beta - 0.5) * 40 + 30))  # 0.5 beta=10, 1.0=30, 2.0=70, 3.0=110->100
-        
-        # IV Rank proxy (historical volatility percentile)
-        if not hist.empty and len(hist) >= 30:
-            closes = hist["Close"].values
+        beta = optional_float(info.get("beta"))
+        beta_score = None if beta is None else min(100, max(0, (beta - 0.5) * 40 + 30))
+
+        # Where today's 20-day realized volatility ranks within the past year.
+        # This is price-based. It is not implied volatility (IV) from options.
+        vol_rank = None
+        if not hist.empty:
+            closes = [float(v) for v in hist["Close"].dropna()]
             returns = [(closes[i]/closes[i-1] - 1) for i in range(1, len(closes))]
-            # Calculate rolling 20-day volatility
             window = 20
-            vols = []
-            for i in range(window, len(returns)):
-                w = returns[i-window:i]
-                vol = (sum([r**2 for r in w]) / window) ** 0.5
-                vols.append(vol)
-            if vols:
-                current_vol = vols[-1]
-                rank = sum(1 for v in vols if v <= current_vol) / len(vols) * 100
-                iv_rank_score = rank
-            else:
-                iv_rank_score = 50
-        else:
-            iv_rank_score = 50
-        
-        # D/E ratio component
-        de_ratio = safe_float(info.get("debtToEquity"), 50)
-        de_score = min(100, max(0, de_ratio / 2))  # 0=0, 100=50, 200=100
-        
-        # Weighted composite
-        risk_score = (beta_score * 0.4) + (iv_rank_score * 0.35) + (de_score * 0.25)
-        risk_score = max(1, min(100, round(risk_score)))
-        
+            vols = [(sum(r**2 for r in returns[i-window:i]) / window) ** 0.5 for i in range(window, len(returns) + 1)]
+            if len(vols) >= 20:  # a rank over a handful of days means nothing
+                vol_rank = sum(1 for v in vols if v <= vols[-1]) / len(vols) * 100
+
+        # D/E ratio component: 0=0, 100=50, 200=100
+        de_ratio = optional_float(info.get("debtToEquity"))
+        de_score = None if de_ratio is None else min(100, max(0, de_ratio / 2))
+
+        parts = [(beta_score, 0.4), (vol_rank, 0.35), (de_score, 0.25)]
+        # One input alone is not a composite. Two or more are reweighted and listed.
+        available = sum(1 for value, _ in parts if value is not None)
+
+        def rounded(value, digits):
+            return None if value is None else round(value, digits)
+
         return {
-            "score": risk_score,
+            "score": weighted_score(parts) if available >= 2 else None,
             "components": {
-                "beta": round(beta, 2),
-                "betaScore": round(beta_score, 1),
-                "ivRank": round(iv_rank_score, 1),
-                "debtToEquity": round(de_ratio, 2),
-                "deScore": round(de_score, 1),
+                "beta": rounded(beta, 2),
+                "betaScore": rounded(beta_score, 1),
+                "volRank": rounded(vol_rank, 1),
+                "debtToEquity": rounded(de_ratio, 2),
+                "deScore": rounded(de_score, 1),
             }
         }
     except Exception as e:
-        return {"score": 50, "components": {}, "error": str(e)}
+        return {"score": None, "components": {}, "error": str(e)}
+
+NO_POSITION = {"kellyPercent": None, "suggestedPercent": None, "winRate": None, "avgWin": None, "avgLoss": None}
 
 def compute_position_sizing(symbol):
     """Kelly Criterion position sizing"""
     try:
-        ticker = yf.Ticker(symbol)
-        hist = ticker.history(period="1y")
-        
-        if hist.empty or len(hist) < 30:
-            return {"kellyPercent": 5, "suggestedPercent": 2.5, "winRate": 0.5, "avgWin": 0, "avgLoss": 0}
-        
-        closes = hist["Close"].values
+        hist = yf.Ticker(symbol).history(period="1y")
+        closes = [] if hist.empty else [float(v) for v in hist["Close"].dropna()]
         returns = [(closes[i]/closes[i-1] - 1) for i in range(1, len(closes))]
-        
         wins = [r for r in returns if r > 0]
         losses = [r for r in returns if r < 0]
-        
-        win_rate = len(wins) / max(len(returns), 1)
-        avg_win = sum(wins) / max(len(wins), 1) if wins else 0
-        avg_loss = abs(sum(losses) / max(len(losses), 1)) if losses else 0.01
-        
+        # Kelly needs both outcomes. Without them there is no size to suggest.
+        if len(closes) < 30 or not wins or not losses:
+            return dict(NO_POSITION)
+
+        win_rate = len(wins) / len(returns)
+        avg_win = sum(wins) / len(wins)
+        avg_loss = abs(sum(losses) / len(losses))
+
         # Kelly Criterion: f = (bp - q) / b where b = avg_win/avg_loss, p = win_rate, q = 1-p
-        if avg_loss > 0:
-            b = avg_win / avg_loss
-            kelly = (b * win_rate - (1 - win_rate)) / max(b, 0.01)
-        else:
-            kelly = 0.1
-        
+        b = avg_win / avg_loss
+        kelly = (b * win_rate - (1 - win_rate)) / max(b, 0.01)
         kelly_pct = max(0, min(25, kelly * 100))  # Cap at 25%
-        suggested_pct = kelly_pct * 0.5  # Half-Kelly for safety
-        
+
         return {
             "kellyPercent": round(kelly_pct, 2),
-            "suggestedPercent": round(suggested_pct, 2),
+            "suggestedPercent": round(kelly_pct * 0.5, 2),  # Half-Kelly for safety
             "winRate": round(win_rate * 100, 1),
             "avgWin": round(avg_win * 100, 3),
             "avgLoss": round(avg_loss * 100, 3),
         }
     except Exception as e:
-        return {"kellyPercent": 5, "suggestedPercent": 2.5, "error": str(e)}
+        return {**NO_POSITION, "error": str(e)}
 
-def get_exit_signals(symbol):
+def get_exit_signals(symbol, technicals=None):
     """Check exit strategy conditions"""
     try:
         ticker = yf.Ticker(symbol)
         info = ticker.info or {}
-        technicals = compute_technicals(symbol)
-        
+        technicals = technicals or compute_technicals(symbol)
+
         alerts = []
-        
+
         # Check if price exceeds analyst target by 1+ std deviation
         price = safe_float(info.get("currentPrice") or info.get("regularMarketPrice"))
         target_mean = safe_float(info.get("targetMeanPrice"))
         target_high = safe_float(info.get("targetHighPrice"))
         target_low = safe_float(info.get("targetLowPrice"))
-        
+
         if target_mean > 0 and price > 0:
             if target_high > 0 and target_low > 0:
                 target_std = (target_high - target_low) / 4  # Approximate std dev
@@ -668,7 +728,7 @@ def get_exit_signals(symbol):
                         "severity": "high",
                         "message": f"Price (${price:.2f}) exceeds analyst mean target (${target_mean:.2f}) by more than 1 standard deviation — historically suggests overextension"
                     })
-        
+
         # Add technical signals
         for sig in technicals.get("signals", []):
             if sig["type"] == "warning":
@@ -677,7 +737,7 @@ def get_exit_signals(symbol):
                     "severity": "medium",
                     "message": sig["message"]
                 })
-        
+
         return {"alerts": alerts, "technicals": technicals}
     except Exception as e:
         return {"alerts": [], "error": str(e)}
@@ -686,7 +746,7 @@ def get_macro_data():
     """Get macro indicators: VIX, S&P 500, Treasury yields"""
     try:
         result = {}
-        
+
         # VIX
         vix = yf.Ticker("^VIX")
         vix_info = vix.info or {}
@@ -694,7 +754,7 @@ def get_macro_data():
             "value": safe_float(vix_info.get("regularMarketPrice") or vix_info.get("previousClose")),
             "change": safe_float(vix_info.get("regularMarketChangePercent")),
         }
-        
+
         # S&P 500
         spy = yf.Ticker("^GSPC")
         spy_info = spy.info or {}
@@ -704,7 +764,7 @@ def get_macro_data():
             "value": spy_price,
             "change": ((spy_price / spy_prev - 1) * 100) if spy_prev > 0 else 0,
         }
-        
+
         # 10Y Treasury
         tnx = yf.Ticker("^TNX")
         tnx_info = tnx.info or {}
@@ -712,13 +772,15 @@ def get_macro_data():
             "value": safe_float(tnx_info.get("regularMarketPrice") or tnx_info.get("previousClose")),
             "change": safe_float(tnx_info.get("regularMarketChangePercent")),
         }
-        
-        # Fed Funds Rate (approximate - use DFF proxy or hardcoded recent)
-        result["fedFunds"] = {
-            "value": 4.33,  # Current approximate - this rarely changes
-            "label": "Fed Funds Rate",
+
+        # 13-week Treasury bill: a live market rate that tracks the Fed's policy rate closely.
+        # Yahoo has no Fed Funds quote, and a typed-in number goes stale without warning.
+        irx_info = yf.Ticker("^IRX").info or {}
+        result["treasury3m"] = {
+            "value": safe_float(irx_info.get("regularMarketPrice") or irx_info.get("previousClose")),
+            "change": safe_float(irx_info.get("regularMarketChangePercent")),
         }
-        
+
         # Market status
         from datetime import datetime
         import pytz
@@ -729,7 +791,7 @@ def get_macro_data():
         minute = now.minute
         is_open = is_weekday and ((hour == 9 and minute >= 30) or (10 <= hour < 16))
         result["marketStatus"] = "Open" if is_open else "Closed"
-        
+
         return result
     except Exception as e:
         return {"error": str(e)}
@@ -758,7 +820,7 @@ def search_ticker(query):
         for sym, name in common.items():
             if query_upper in sym or query.lower() in name.lower():
                 results.append({"symbol": sym, "name": name})
-        
+
         # Also try yfinance search
         if not results or len(results) < 3:
             try:
@@ -771,7 +833,7 @@ def search_ticker(query):
                     })
             except:
                 pass
-        
+
         return results[:10]
     except:
         return []
@@ -797,7 +859,7 @@ def get_trends(symbol):
                 for kw in keywords:
                     if kw in title:
                         found[category] = found.get(category, 0) + 1
-        
+
         trends = [{"topic": k, "mentions": v} for k, v in sorted(found.items(), key=lambda x: -x[1])]
         return trends[:6]
     except:
@@ -838,11 +900,13 @@ def resolve_history(symbol: str):
 if __name__ == "__main__":
     action = sys.argv[1] if len(sys.argv) > 1 else "help"
     symbol = sys.argv[2] if len(sys.argv) > 2 else ""
-    
+
     if action == "ticker":
         ticker = get_ticker_data(symbol)
         ticker["data_sources"] = {"quote": "yahoo", "fundamentals": "yahoo"}
         print(json.dumps(ticker))
+    elif action == "historical-range":
+        print(json.dumps(get_historical_range(symbol, sys.argv[3] if len(sys.argv) > 3 else "", sys.argv[4] if len(sys.argv) > 4 else "")))
     elif action == "historical":
         period = sys.argv[3] if len(sys.argv) > 3 else "6mo"
         print(json.dumps(get_historical(symbol, period)))
@@ -877,7 +941,7 @@ if __name__ == "__main__":
         quotes = {}
         for sym in symbols:
             t = get_ticker_data(sym)
-            if not t.get("error"):
+            if not t.get("error") and t.get("changePercent") is not None:
                 quotes[sym.upper()] = {
                     "symbol": sym.upper(),
                     "price": t.get("price", 0),
@@ -913,12 +977,13 @@ if __name__ == "__main__":
                 "notes": str(e)[:200],
             }
 
+        technicals = compute_technicals(symbol, hist)
         result = {
             "ticker": ticker,
             "analyst": get_analyst_data(symbol),
             "sentiment": compute_sentiment(symbol),
             "risk": compute_risk_score(symbol),
-            "technicals": compute_technicals(symbol),
+            "technicals": technicals,
             "quant_indicators": quant_indicators,
             "risk_metrics": risk_metrics,
             "predictive": predictive,
@@ -931,7 +996,7 @@ if __name__ == "__main__":
                 "fundamentals": "yahoo",
             },
             "position": compute_position_sizing(symbol),
-            "exit": get_exit_signals(symbol),
+            "exit": get_exit_signals(symbol, technicals),
             "news": get_news(symbol),
             "trends": get_trends(symbol),
         }

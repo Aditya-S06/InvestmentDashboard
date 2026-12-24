@@ -27,7 +27,10 @@ export function WebullBlotterClient() {
 
   // Refreshing a live working order is what triggers syncLiveFill server-side.
   const syncLiveFills = async (rows: any[]) => {
-    const working = rows.filter((o) => o.environment === 'prod' && !o.terminal).slice(0, MAX_FILL_REFRESH);
+    // Unconfirmed orders come first in either environment: they may be live.
+    const unknown = rows.filter((o) => o.status === 'UNKNOWN');
+    const working = [...unknown, ...rows.filter((o) => o.environment === 'prod' && !o.terminal && o.status !== 'UNKNOWN')]
+      .slice(0, MAX_FILL_REFRESH);
     if (working.length === 0) return;
     const results = await Promise.all(
       working.map((o) =>
@@ -129,7 +132,9 @@ export function WebullBlotterClient() {
                 <td className="px-3 py-2 font-mono text-[#00c853]">{o.symbol}</td>
                 <td className="px-3 py-2">{o.side}</td>
                 <td className="px-3 py-2 tabular-nums">{o.qty}</td>
-                <td className="px-3 py-2">{o.status}</td>
+                <td className={`px-3 py-2 ${o.status === 'UNKNOWN' ? 'font-semibold text-amber-300' : ''}`}>
+                  {o.status === 'UNKNOWN' ? 'UNKNOWN · check Webull' : o.status}
+                </td>
                 <td className="px-3 py-2 tabular-nums">
                   {o.filledQty}
                   {o.avgFillPrice != null ? ` @ ${o.avgFillPrice}` : ''}

@@ -9,6 +9,18 @@ import { deskCursorScope, followDeskJsonl } from './stream-file';
 const mocks = vi.hoisted(() => ({ auth: vi.fn(), find: vi.fn() }));
 vi.mock('@/lib/desk/access', () => ({ requireDeskAccess: mocks.auth }));
 vi.mock('@/lib/prisma', () => ({ prisma: { deskRun: { findFirst: mocks.find } } }));
+// Production reads reports with SQL (executed for real in report-store.test.ts).
+// This keeps its owner, membership and ticker-selection rules over fixture rows.
+vi.mock('@/lib/desk/report-store', async original => ({
+  ...await original<typeof import('./report-store')>(),
+  readDeskRunForDisplay: async (id: string, userId: string, ticker?: string) => {
+    const row = await mocks.find({ where: { id, userId } });
+    if (!row || (ticker && !row.tickers.includes(ticker))) return null;
+    const results = row.finalState?.deskResults?.results;
+    return { ...row, reportOversized: false, ...(ticker && results ? { finalState: { deskResults: {
+      version: 1, results: results.filter((item: { ticker: string }) => item.ticker === ticker) } } } : {}) };
+  },
+}));
 vi.mock('./runner', async original => ({ ...await original<typeof import('./runner')>(),
   reapOrphanDeskRuns: vi.fn(), finalizeDeskRun: vi.fn() }));
 import { GET as download } from '../../app/api/desk/runs/[id]/download/route';

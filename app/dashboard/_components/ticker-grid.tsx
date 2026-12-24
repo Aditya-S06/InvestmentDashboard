@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { Star, X, TrendingUp, TrendingDown, Loader2 } from 'lucide-react';
 import type { TickerCardData, WatchlistItem } from '@/lib/types';
+import { formatAsOf } from '@/lib/market/quotes';
 import { DRAG_MIME } from './watchlist-sidebar';
 import { useTradeTicketOptional } from './trade-ticket-provider';
 
@@ -19,8 +20,9 @@ function formatLargeNum(n: number | null | undefined): string {
   return '$' + n.toFixed(0);
 }
 
-function SentimentBar({ score, label }: { score: number; label: string }) {
-  const clampedScore = Math.max(0, Math.min(100, score ?? 50));
+function SentimentBar({ score, label }: { score: number | null; label: string }) {
+  if (score == null) return <p className="text-[9px] text-muted-foreground">Sentiment unavailable</p>;
+  const clampedScore = Math.max(0, Math.min(100, score));
   const getColor = (s: number) => {
     if (s >= 70) return '#00c853';
     if (s >= 55) return '#66bb6a';
@@ -46,8 +48,9 @@ function SentimentBar({ score, label }: { score: number; label: string }) {
   );
 }
 
-function RiskBadge({ score }: { score: number }) {
-  const s = Math.max(1, Math.min(100, score ?? 50));
+function RiskBadge({ score }: { score: number | null }) {
+  if (score == null) return <span className="text-[9px] text-muted-foreground">Risk —</span>;
+  const s = Math.max(1, Math.min(100, score));
   const color = s < 33 ? '#00c853' : s < 66 ? '#ffa726' : '#ff1744';
   const label = s < 33 ? 'Low' : s < 66 ? 'Med' : 'High';
 
@@ -201,12 +204,15 @@ export function TickerGrid({
             {/* Price */}
             <div className="mb-3">
               <span className="font-mono text-xl font-bold text-foreground">{formatPrice(ticker?.price)}</span>
-              <div className={`flex items-center gap-1 mt-0.5 ${isPositive ? 'text-[#00c853]' : 'text-[#ff1744]'}`}>
+              {ticker.change != null && ticker.changePercent != null && <div className={`flex items-center gap-1 mt-0.5 ${isPositive ? 'text-[#00c853]' : 'text-[#ff1744]'}`}>
                 {isPositive ? <TrendingUp className="w-3 h-3" /> : <TrendingDown className="w-3 h-3" />}
                 <span className="font-mono text-xs font-medium">
-                  {isPositive ? '+' : ''}{ticker?.change?.toFixed?.(2) ?? '0'} ({isPositive ? '+' : ''}{ticker?.changePercent?.toFixed?.(2) ?? '0'}%)
+                  {isPositive ? '+' : ''}{ticker.change.toFixed(2)} ({isPositive ? '+' : ''}{ticker.changePercent.toFixed(2)}%)
                 </span>
-              </div>
+              </div>}
+              <p className="mt-0.5 text-[9px] text-muted-foreground">
+                {formatAsOf(ticker.asOf) ? `As of ${formatAsOf(ticker.asOf)}` : 'Quote time unavailable'}
+              </p>
             </div>
 
             {/* Sentiment */}

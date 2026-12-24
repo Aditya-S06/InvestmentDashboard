@@ -1,3 +1,4 @@
+import { workRateLimit } from '@/lib/security/work-rate-limit';
 import { withMutationProtection } from '@/lib/security/mutation';
 export const dynamic = 'force-dynamic';
 
@@ -20,6 +21,8 @@ interface RouteContext {
 async function POSTHandler(request: Request, { params }: RouteContext) {
   const userId = await requirePaperUser();
   if (userId instanceof NextResponse) return userId;
+  const limited = workRateLimit(userId, 'paperWrite');
+  if (limited) return limited;
   try {
     const body = await readJsonObject(request);
     const current = await prisma.paperTrade.findFirst({

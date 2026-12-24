@@ -4,7 +4,10 @@ import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { X, Star, AlertTriangle, TrendingUp, TrendingDown, Loader2, Shield, Target, BarChart3, Newspaper, Sparkles, ExternalLink, Info, BrainCircuit, Gauge, NotebookPen, ArrowLeftRight } from 'lucide-react';
 import type { FullTickerData, NewsItem, ExitSignal } from '@/lib/types';
+import { formatAsOf } from '@/lib/market/quotes';
 import { PriceChart } from './price-chart';
+import { ChartRequestFeedback } from './chart-request-feedback';
+import { useHistoricalChart } from '@/lib/market/use-historical-chart';
 import { RsiGauge } from './rsi-gauge';
 import { MacdChart } from './macd-chart';
 import { useTradeTicketOptional } from './trade-ticket-provider';
@@ -43,25 +46,36 @@ function CredibilityBadge({ level }: { level: string }) {
   );
 }
 
+const MISSING_COLOR = 'hsl(var(--muted-foreground))';
+function sentimentColor(score: number | null) {
+  return score == null ? MISSING_COLOR : score >= 55 ? '#00c853' : score >= 45 ? '#ffa726' : '#ff1744';
+}
+function riskColor(score: number | null) {
+  return score == null ? MISSING_COLOR : score < 33 ? '#00c853' : score < 66 ? '#ffa726' : '#ff1744';
+}
+function riskLabel(score: number | null) {
+  return score == null ? 'Unavailable' : score < 33 ? 'Low' : score < 66 ? 'Medium' : 'High';
+}
+
 export function DetailModal({ symbol, onClose, isWatchlisted, onToggleWatchlist }: DetailModalProps) {
   const router = useRouter();
   const trade = useTradeTicketOptional();
   const [data, setData] = useState<FullTickerData | null>(null);
-  const [historical, setHistorical] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [period, setPeriod] = useState('6mo');
+  const chart = useHistoricalChart(symbol, period);
 
   useEffect(() => {
+    const controller = new AbortController();
     setLoading(true);
-    Promise.all([
-      fetch(`/api/market/full?symbol=${symbol}`).then(r => r.ok ? r.json() : null).catch(() => null),
-      fetch(`/api/market/historical?symbol=${symbol}&period=${period}`).then(r => r.ok ? r.json() : null).catch(() => null),
-    ]).then(([fullData, histData]) => {
-      setData(fullData);
-      setHistorical(histData ?? []);
-      setLoading(false);
-    });
-  }, [symbol, period]);
+    void fetch(`/api/market/full?symbol=${encodeURIComponent(symbol)}`, { signal: controller.signal })
+      .then(r => r.ok ? r.json() : null).catch(() => null).then((fullData) => {
+        if (controller.signal.aborted) return;
+        setData(fullData);
+        setLoading(false);
+      });
+    return () => controller.abort();
+  }, [symbol]);
 
   const ticker = data?.ticker;
   const analyst = data?.analyst;
@@ -160,9 +174,14 @@ export function DetailModal({ symbol, onClose, isWatchlisted, onToggleWatchlist 
                 <div className="flex items-baseline gap-3 mb-1">
                   <span className="font-mono text-3xl font-bold">{formatPrice(ticker?.price)}</span>
                   <span className={`font-mono text-lg font-medium ${isPositive ? 'text-[#00c853]' : 'text-[#ff1744]'}`}>
-                    {isPositive ? '+' : ''}{ticker?.change?.toFixed?.(2)} ({isPositive ? '+' : ''}{ticker?.changePercent?.toFixed?.(2)}%)
+                    {ticker?.change != null && ticker.changePercent != null
+                      ? `${isPositive ? '+' : ''}${ticker.change.toFixed(2)} (${isPositive ? '+' : ''}${ticker.changePercent.toFixed(2)}%)`
+                      : null}
                   </span>
                 </div>
+                <p className="mb-1 text-[10px] text-muted-foreground">
+                  {formatAsOf(ticker?.asOf) ? `As of ${formatAsOf(ticker?.asOf)} · Yahoo, may be delayed` : 'Quote time unavailable'}
+                </p>
                 <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
                   <span>Open: <span className="text-foreground font-mono">{formatPrice(ticker?.open)}</span></span>
                   <span>High: <span className="text-foreground font-mono">{formatPrice(ticker?.dayHigh)}</span></span>
@@ -181,10 +200,10 @@ export function DetailModal({ symbol, onClose, isWatchlisted, onToggleWatchlist 
                     <p className="text-[10px] text-muted-foreground mb-1">Sentiment</p>
                     <div className="text-center">
                       <span className="font-mono text-2xl font-bold" style={{
-                        color: sentiment.score >= 55 ? '#00c853' : sentiment.score >= 45 ? '#ffa726' : '#ff1744'
-                      }}>{sentiment.score}</span>
+                        color: sentimentColor(sentiment.score)
+                      }}>{sentiment.score ?? '—'}</span>
                       <p className="text-[10px] font-medium" style={{
-                        color: sentiment.score >= 55 ? '#00c853' : sentiment.score >= 45 ? '#ffa726' : '#ff1744'
+                        color: sentimentColor(sentiment.score)
                       }}>{sentiment.label}</p>
                     </div>
                   </div>
@@ -194,11 +213,11 @@ export function DetailModal({ symbol, onClose, isWatchlisted, onToggleWatchlist 
                     <p className="text-[10px] text-muted-foreground mb-1">Risk</p>
                     <div className="text-center">
                       <span className="font-mono text-2xl font-bold" style={{
-                        color: risk.score < 33 ? '#00c853' : risk.score < 66 ? '#ffa726' : '#ff1744'
-                      }}>{risk.score}</span>
+                        color: riskColor(risk.score)
+                      }}>{risk.score ?? '—'}</span>
                       <p className="text-[10px] font-medium" style={{
-                        color: risk.score < 33 ? '#00c853' : risk.score < 66 ? '#ffa726' : '#ff1744'
-                      }}>{risk.score < 33 ? 'Low' : risk.score < 66 ? 'Medium' : 'High'}</p>
+                        color: riskColor(risk.score)
+                      }}>{riskLabel(risk.score)}</p>
                     </div>
                   </div>
                 )}
@@ -293,7 +312,8 @@ export function DetailModal({ symbol, onClose, isWatchlisted, onToggleWatchlist 
                 </div>
               </div>
               <div className="h-64">
-                <PriceChart data={historical} isPositive={isPositive} />
+                {chart.loading || chart.error ? <ChartRequestFeedback request={chart} /> :
+                  <PriceChart data={chart.data} isPositive={isPositive} />}
               </div>
             </div>
 
@@ -305,7 +325,7 @@ export function DetailModal({ symbol, onClose, isWatchlisted, onToggleWatchlist 
                   <Target className="w-4 h-4 text-[#60B5FF]" /> Technical Indicators
                 </h3>
                 <div className="grid grid-cols-2 gap-4">
-                  <RsiGauge value={technicals?.rsi ?? 50} />
+                  <RsiGauge value={technicals?.rsi} />
                   <MacdChart data={technicals} />
                 </div>
                 {(technicals?.signals?.length ?? 0) > 0 && (
@@ -331,24 +351,24 @@ export function DetailModal({ symbol, onClose, isWatchlisted, onToggleWatchlist 
                   <div className="space-y-3">
                     <div className="flex items-center justify-center">
                       <div className="w-20 h-20 rounded-full flex items-center justify-center border-4" style={{
-                        borderColor: risk.score < 33 ? '#00c853' : risk.score < 66 ? '#ffa726' : '#ff1744',
-                        color: risk.score < 33 ? '#00c853' : risk.score < 66 ? '#ffa726' : '#ff1744',
+                        borderColor: riskColor(risk.score),
+                        color: riskColor(risk.score),
                       }}>
-                        <span className="font-mono text-2xl font-bold">{risk.score}</span>
+                        <span className="font-mono text-2xl font-bold">{risk.score ?? '—'}</span>
                       </div>
                     </div>
                     <div className="space-y-2">
                       {[
-                        { label: 'Beta', value: risk?.components?.beta?.toFixed?.(2) ?? '—', score: risk?.components?.betaScore ?? 0, weight: '40%' },
-                        { label: 'IV Rank', value: (risk?.components?.ivRank?.toFixed?.(0) ?? '0') + '%', score: risk?.components?.ivRank ?? 0, weight: '35%' },
-                        { label: 'D/E Ratio', value: risk?.components?.debtToEquity?.toFixed?.(0) ?? '—', score: risk?.components?.deScore ?? 0, weight: '25%' },
+                        { label: 'Beta', value: risk?.components?.beta?.toFixed?.(2) ?? '—', score: risk?.components?.betaScore, weight: '40%' },
+                        { label: 'Vol Rank', value: risk?.components?.volRank != null ? `${risk.components.volRank.toFixed(0)}%` : '—', score: risk?.components?.volRank, weight: '35%' },
+                        { label: 'D/E Ratio', value: risk?.components?.debtToEquity?.toFixed?.(0) ?? '—', score: risk?.components?.deScore, weight: '25%' },
                       ].map((item, i) => (
                         <div key={i} className="flex items-center gap-2 text-xs">
                           <span className="text-muted-foreground w-16">{item.label}</span>
                           <div className="flex-1 h-1.5 bg-secondary rounded-full overflow-hidden">
                             <div className="h-full rounded-full" style={{
-                              width: `${Math.min(100, item.score)}%`,
-                              backgroundColor: item.score < 33 ? '#00c853' : item.score < 66 ? '#ffa726' : '#ff1744',
+                              width: `${Math.min(100, item.score ?? 0)}%`,
+                              backgroundColor: riskColor(item.score ?? null),
                             }} />
                           </div>
                           <span className="font-mono text-foreground w-12 text-right">{item.value}</span>
@@ -356,6 +376,11 @@ export function DetailModal({ symbol, onClose, isWatchlisted, onToggleWatchlist 
                         </div>
                       ))}
                     </div>
+                    <p className="text-[9px] text-muted-foreground">
+                      Vol Rank compares recent price swings with the past year. It is not options implied volatility.
+                      {[risk.components?.betaScore, risk.components?.volRank, risk.components?.deScore].some((v) => v == null)
+                        && (risk.score == null ? ' Too little data for a score.' : ' Missing inputs are left out and the other weights scaled up.')}
+                    </p>
                   </div>
                 )}
               </div>
@@ -426,26 +451,26 @@ export function DetailModal({ symbol, onClose, isWatchlisted, onToggleWatchlist 
                   <div className="space-y-3">
                     <div className="text-center">
                       <p className="text-[10px] text-muted-foreground">Suggested Position Size (Half-Kelly)</p>
-                      <p className="font-mono text-3xl font-bold text-[#60B5FF] mt-1">{position?.suggestedPercent?.toFixed?.(1) ?? '0'}%</p>
+                      <p className="font-mono text-3xl font-bold text-[#60B5FF] mt-1">{formatMetric(position.suggestedPercent, 1, '%')}</p>
                       <p className="text-[10px] text-muted-foreground mt-0.5">of portfolio capital</p>
                     </div>
 
                     <div className="grid grid-cols-2 gap-2 text-xs">
                       <div className="bg-secondary/50 rounded p-2">
                         <p className="text-[9px] text-muted-foreground">Full Kelly</p>
-                        <p className="font-mono font-medium">{position?.kellyPercent?.toFixed?.(1) ?? '0'}%</p>
+                        <p className="font-mono font-medium">{formatMetric(position.kellyPercent, 1, '%')}</p>
                       </div>
                       <div className="bg-secondary/50 rounded p-2">
                         <p className="text-[9px] text-muted-foreground">Historical Win Rate</p>
-                        <p className="font-mono font-medium">{position?.winRate?.toFixed?.(1) ?? '0'}%</p>
+                        <p className="font-mono font-medium">{formatMetric(position.winRate, 1, '%')}</p>
                       </div>
                       <div className="bg-secondary/50 rounded p-2">
                         <p className="text-[9px] text-muted-foreground">Avg Win</p>
-                        <p className="font-mono font-medium text-[#00c853]">+{position?.avgWin?.toFixed?.(3) ?? '0'}%</p>
+                        <p className="font-mono font-medium text-[#00c853]">{position.avgWin == null ? '—' : `+${position.avgWin.toFixed(3)}%`}</p>
                       </div>
                       <div className="bg-secondary/50 rounded p-2">
                         <p className="text-[9px] text-muted-foreground">Avg Loss</p>
-                        <p className="font-mono font-medium text-[#ff1744]">-{position?.avgLoss?.toFixed?.(3) ?? '0'}%</p>
+                        <p className="font-mono font-medium text-[#ff1744]">{position.avgLoss == null ? '—' : `-${position.avgLoss.toFixed(3)}%`}</p>
                       </div>
                     </div>
 

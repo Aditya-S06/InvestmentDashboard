@@ -9,6 +9,7 @@ it('keeps published ceilings aligned with the supervisor policy', () => {
   for (const [depth, policy] of Object.entries(DESK_POLICY)) {
     expect(python).toContain(`'${depth}': ${policy.minutes * 60}`);
     expect(python).toContain(`'${depth}': ${policy.toolRounds}`);
+    expect(python).toContain(`'${depth}': dict(analysts=${policy.analystSeconds},`);
   }
 });
 

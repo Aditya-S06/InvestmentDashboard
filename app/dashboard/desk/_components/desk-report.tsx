@@ -6,7 +6,7 @@ import { useId, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Download, Loader2, RefreshCw, Sparkles, Star } from 'lucide-react';
 import { toast } from 'sonner';
-import { InsightMarkdown } from '../../insights/_components/insight-markdown';
+import { DeskMarkdown } from './desk-markdown';
 import {
   DESK_REPORT_TABS,
   createInputFromDeskRun,
@@ -62,7 +62,7 @@ function Memo({ title, text }: { title: string; text: string }) {
       </header>
       <div className="px-3 py-3">
         {text.trim() ? (
-          <InsightMarkdown content={text} />
+          <DeskMarkdown content={text} />
         ) : (
           <p className="text-sm text-muted-foreground">No memo from this analyst.</p>
         )}
@@ -166,8 +166,8 @@ export function DeskReport({
     ?? results.find(isAvailableDeskResult) ?? results[0];
   const available = !!selected && isAvailableDeskResult(selected);
   const ticker = selected?.ticker ?? '';
-  const { report, rating } = selected ? reportForDeskResult(selected, asOf)
-    : { report: parseDeskReport(null, ''), rating: null };
+  const { report, rating } = useMemo(() => selected ? reportForDeskResult(selected, asOf)
+    : { report: parseDeskReport(null, ''), rating: null }, [selected, asOf]);
   const onWatchlist = watchlist.some((item) => item.ticker === ticker);
   const rerunInput = createInputFromDeskRun(params, {
     tickers,
@@ -341,7 +341,14 @@ export function DeskReport({
       </div>
 
       <div role="tabpanel" id={`${tabsId}-panel`} aria-labelledby={`${tabsId}-${tab}`} tabIndex={0} className="p-4">
-        {!available ? <p className="text-sm text-muted-foreground">{selected?.error || 'No completed report for this ticker.'}</p> : tab === 'overview' ? (
+        {available && selected?.error && <p role="status" className="mb-3 text-sm text-amber-600 dark:text-amber-400">{selected.error}</p>}
+        {!available ? <div className="space-y-4">
+          <p role="status" className="rounded-md border border-amber-500/30 bg-amber-500/5 p-3 text-sm text-amber-600 dark:text-amber-400">
+            Incomplete research — no final signal. {selected?.error || 'No completed report for this ticker.'}
+          </p>
+          {tab === 'overview' ? <p className="text-sm text-muted-foreground">Any completed agent notes are retained in the report sections. They are partial research, not a completed decision.</p>
+            : <TabPanel tab={tab} analysts={analysts} report={report} />}
+        </div> : tab === 'overview' ? (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center gap-2">
               <span className="font-mono text-lg font-semibold text-[#00c853]">{ticker || '—'}</span>
@@ -354,7 +361,7 @@ export function DeskReport({
             {report.executiveSummary ? (
               <div>
                 <h3 className="mb-1 text-[10px] uppercase tracking-wide text-muted-foreground">Executive summary</h3>
-                <p className="text-sm leading-relaxed text-foreground">{report.executiveSummary}</p>
+                <DeskMarkdown content={report.executiveSummary} />
               </div>
             ) : (
               <p className="text-sm text-muted-foreground">No executive summary in this run.</p>
@@ -364,25 +371,25 @@ export function DeskReport({
                 {report.horizon && (
                   <div>
                     <dt className="text-[10px] uppercase tracking-wide text-muted-foreground">Horizon</dt>
-                    <dd className="text-sm">{report.horizon}</dd>
+                    <dd><DeskMarkdown content={report.horizon} /></dd>
                   </div>
                 )}
                 {report.entry && (
                   <div>
                     <dt className="text-[10px] uppercase tracking-wide text-muted-foreground">Entry</dt>
-                    <dd className="text-sm">{report.entry}</dd>
+                    <dd><DeskMarkdown content={report.entry} /></dd>
                   </div>
                 )}
                 {report.stop && (
                   <div>
                     <dt className="text-[10px] uppercase tracking-wide text-muted-foreground">Stop</dt>
-                    <dd className="text-sm">{report.stop}</dd>
+                    <dd><DeskMarkdown content={report.stop} /></dd>
                   </div>
                 )}
                 {report.sizing && (
                   <div>
                     <dt className="text-[10px] uppercase tracking-wide text-muted-foreground">Sizing</dt>
-                    <dd className="text-sm">{report.sizing}</dd>
+                    <dd><DeskMarkdown content={report.sizing} /></dd>
                   </div>
                 )}
               </dl>
@@ -392,13 +399,13 @@ export function DeskReport({
                 {report.bullExcerpt && (
                   <blockquote className="rounded-md border border-[#00c853]/20 bg-[#00c853]/5 p-3">
                     <div className="mb-1 text-[10px] uppercase tracking-wide text-[#00c853]">Bull</div>
-                    <p className="text-sm leading-relaxed text-foreground/90">{report.bullExcerpt}</p>
+                    <DeskMarkdown content={report.bullExcerpt} />
                   </blockquote>
                 )}
                 {report.bearExcerpt && (
                   <blockquote className="rounded-md border border-[#ff1744]/20 bg-[#ff1744]/5 p-3">
                     <div className="mb-1 text-[10px] uppercase tracking-wide text-[#ff1744]">Bear</div>
-                    <p className="text-sm leading-relaxed text-foreground/90">{report.bearExcerpt}</p>
+                    <DeskMarkdown content={report.bearExcerpt} />
                   </blockquote>
                 )}
               </div>

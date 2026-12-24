@@ -6,7 +6,9 @@ import { requireDeskAccess } from '@/lib/desk/access';
 import { finalizeDeskRun, hydrateDeskRun } from '@/lib/desk/runner';
 import { redactDeskSecrets } from '@/lib/desk/redact';
 import { deskReportMarkdown, deskRunResults, isAvailableDeskResult, reportForDeskResult, selectDeskResult } from '@/lib/desk/report';
-import { prisma } from '@/lib/prisma';
+import { workRateLimit } from '@/lib/security/work-rate-limit';
+import { readDeskRunForDisplay } from '@/lib/desk/report-store';
+import { boundedDeskDisplay, DESK_REPORT_LIMITS, REPORT_LIMIT_MESSAGE } from '@/lib/desk/report-limits';
 
 interface RouteContext {
   params: Promise<{ id: string }>;
@@ -103,14 +105,14 @@ function buildStoredZip(files: { name: string; data: Buffer }[]): ReadableStream
 export async function GET(req: NextRequest, { params }: RouteContext) {
   const auth = await requireDeskAccess();
   if (auth instanceof NextResponse) return auth;
+  const limited = workRateLimit(auth.userId, 'deskReport');
+  if (limited) return limited;
 
   await finalizeDeskRun((await params).id, auth.userId);
-  const run = await prisma.deskRun.findFirst({
-    where: { id: (await params).id, userId: auth.userId },
-  });
+  const run = await readDeskRunForDisplay((await params).id, auth.userId);
   if (!run) return NextResponse.json({ error: 'Run not found' }, { status: 404 });
 
-  const hydrated = hydrateDeskRun(run);
+  const hydrated = boundedDeskDisplay(run.reportOversized ? run : hydrateDeskRun(run), run.reportOversized);
   const requested = req.nextUrl.searchParams.get('ticker');
   const selected = selectDeskResult(hydrated, requested);
   if (!selected) return NextResponse.json({ error: 'Ticker not found' }, { status: 404 });
@@ -123,7 +125,10 @@ export async function GET(req: NextRequest, { params }: RouteContext) {
   const slug = selected.ticker.replace(/[^A-Z0-9.-]/gi, '_');
   if (format === 'md') {
     const { report, rating } = reportForDeskResult(selected, run.asOf);
-    return new NextResponse(scrub(deskReportMarkdown(report, rating)), { headers: {
+    const markdown = scrub(deskReportMarkdown(report, rating));
+    if (Buffer.byteLength(markdown, 'utf8') > DESK_REPORT_LIMITS.responseBytes) return NextResponse.json({ error: REPORT_LIMIT_MESSAGE }, { status: 413 });
+    return new NextResponse(markdown, { headers: {
+      'Cache-Control': 'no-store',
       'Content-Type': 'text/markdown; charset=utf-8',
       'Content-Disposition': `attachment; filename="${slug}-desk-report.md"`,
     } });
@@ -140,7 +145,15 @@ export async function GET(req: NextRequest, { params }: RouteContext) {
       }, null, 2))) },
     ];
   });
+  const unavailable = deskRunResults(hydrated).filter(result => !isAvailableDeskResult(result));
+  if (unavailable.length) files.push({ name: 'report-status.json', data: Buffer.from(JSON.stringify({
+    incomplete: true, reports: unavailable.map(({ ticker, status, error }) => ({ ticker, status, error })),
+  })) });
+  if (files.reduce((bytes, file) => bytes + file.data.length + Buffer.byteLength(file.name, 'utf8') * 2 + 76, 22) > DESK_REPORT_LIMITS.responseBytes) {
+    return NextResponse.json({ error: REPORT_LIMIT_MESSAGE }, { status: 413 });
+  }
   return new NextResponse(buildStoredZip(files), { headers: {
+    'Cache-Control': 'no-store',
     'Content-Type': 'application/zip',
     'Content-Disposition': 'attachment; filename="desk-reports.zip"',
   } });

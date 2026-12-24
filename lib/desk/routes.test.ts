@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // rejection and legacy archive coverage that the new-run fixture cannot replace.
 const mocks = vi.hoisted(() => ({ auth: vi.fn(), findFirst: vi.fn(), create: vi.fn(), rate: vi.fn(), start: vi.fn(), reap: vi.fn() }));
 vi.mock('@/lib/desk/access', () => ({ requireDeskAccess: mocks.auth }));
+vi.mock('@/lib/desk/report-store', () => ({ readDeskRunForDisplay: (id: string, userId: string) => mocks.findFirst({ where: { id, userId } }) }));
 vi.mock('@/lib/desk/rate-limit', () => ({ consumeDeskRateLimit: mocks.rate }));
 vi.mock('@/lib/desk/runner', async importOriginal => ({ ...await importOriginal<typeof import('./runner')>(),
   startDeskRun: mocks.start, reapOrphanDeskRuns: mocks.reap,

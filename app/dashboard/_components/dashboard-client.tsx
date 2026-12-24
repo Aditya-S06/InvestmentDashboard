@@ -16,7 +16,7 @@ import { Settings, ChevronRight, ChevronLeft } from 'lucide-react';
 export function DashboardClient() {
   const { status } = useSession() || {};
   const router = useRouter();
-  const { tickers, watchlistPrices, macro, loadingTickers, addTicker, removeTicker } = useQuotes();
+  const { tickers, watchlistPrices, macro, loadingTickers, checkedAt, refreshing, refreshFailed, refreshQuotes, addTicker, removeTicker } = useQuotes();
   const { watchlist, loadingWatchlist, toggleWatchlist } = useWatchlist();
   const [selectedTicker, setSelectedTicker] = useState<string | null>(null);
   const [showWatchlist, setShowWatchlist] = useState(true);
@@ -88,6 +88,7 @@ export function DashboardClient() {
           <WatchlistSidebar
             watchlist={watchlist}
             prices={watchlistPrices}
+            freshness={{ checkedAt, refreshing, failed: refreshFailed, onRefresh: refreshQuotes }}
             loading={loadingWatchlist}
             onSelectTicker={setSelectedTicker}
             onRemove={toggleWatchlist}
@@ -101,6 +102,7 @@ export function DashboardClient() {
           <WatchlistSidebar
             watchlist={watchlist}
             prices={watchlistPrices}
+            freshness={{ checkedAt, refreshing, failed: refreshFailed, onRefresh: refreshQuotes }}
             loading={loadingWatchlist}
             onSelectTicker={(sym) => { setSelectedTicker(sym); setShowWatchlist(false); }}
             onRemove={toggleWatchlist}

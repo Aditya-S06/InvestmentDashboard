@@ -2,7 +2,7 @@
 
 import { apiFetch } from '@/lib/http/api-fetch';
 
-import { useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import { Loader2, X } from 'lucide-react';
 import {
@@ -61,6 +61,21 @@ export function DeskLaunchForm() {
   const [resume, setResume] = useState<DeskCheckpointReference>();
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [checkpointError, setCheckpointError] = useState<string | null>(null);
+  const [checkpointRefresh, setCheckpointRefresh] = useState(0);
+  const [clearing, setClearing] = useState(false);
+  const [retryBlocked, setRetryBlocked] = useState(false);
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(retryTimer.current), []);
+  const noteBusyResponse = useCallback((response: Response) => {
+    if (response.status !== 429 && response.status !== 503) return;
+    const seconds = Number(response.headers.get('Retry-After'));
+    const delay = Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds, 3600) * 1000 : 3000;
+    clearTimeout(retryTimer.current);
+    setRetryBlocked(true);
+    // Re-enable manual actions only. Never replay a launch or deletion.
+    retryTimer.current = setTimeout(() => setRetryBlocked(false), delay);
+  }, []);
 
   useEffect(() => {
     if (tickers.length === 0) {
@@ -72,16 +87,24 @@ export function DeskLaunchForm() {
     void apiFetch(`/api/desk/checkpoints?${query}`, { cache: 'no-store' })
       .then(async (res) => {
         const data = (await res.json().catch(() => null)) as { checkpoints?: DeskCheckpointListing[] } | null;
-        if (cancelled) return;        if (!res.ok) { setResumable([]); return; }
+        if (cancelled) return;
+        if (!res.ok) {
+          noteBusyResponse(res);
+          setCheckpointError(res.status === 429 || res.status === 503
+            ? 'Checkpoint service is busy. Wait a moment, then refresh.' : 'Could not load checkpoints. Please refresh.');
+          setResumable([]);
+          return;
+        }
+        setCheckpointError(null);
         setResumable(data?.checkpoints ?? []);
       })
       .catch(() => {
-        if (!cancelled) setResumable([]);
+        if (!cancelled) { setResumable([]); setCheckpointError('Could not load checkpoints. Please refresh.'); }
       });
     return () => {
       cancelled = true;
     };
-  }, [tickers]);
+  }, [tickers, checkpointRefresh, noteBusyResponse]);
 
   const addTicker = (raw: string) => {
     const symbol = raw.trim().toUpperCase();
@@ -107,6 +130,8 @@ export function DeskLaunchForm() {
   };
 
   const clearCheckpoint = async (ticker: string) => {
+    if (retryBlocked || clearing || submitting) return;
+    setClearing(true);
     setError(null);
     try {
       const res = await apiFetch('/api/desk/checkpoints', {
@@ -115,6 +140,7 @@ export function DeskLaunchForm() {
         body: JSON.stringify({ ticker }),
       });
       if (!res.ok) {
+        noteBusyResponse(res);
         const data = await res.json().catch(() => ({}));
         setError(typeof data?.error === 'string' ? data.error : 'Could not clear checkpoint');
         return;
@@ -123,6 +149,8 @@ export function DeskLaunchForm() {
       setResumable((current) => current.filter((item) => item.ticker !== ticker));
     } catch {
       setError('Could not clear checkpoint');
+    } finally {
+      setClearing(false);
     }
   };
 
@@ -160,6 +188,7 @@ export function DeskLaunchForm() {
 
   const onSubmit = async (event: FormEvent) => {
     event.preventDefault();
+    if (retryBlocked || clearing || submitting) return;
     const pending = draft.trim().toUpperCase();
     const nextTickers = [...tickers];
     if (pending && !nextTickers.includes(pending) && nextTickers.length < MAX_TICKERS && pending.length <= 10) {
@@ -192,6 +221,7 @@ export function DeskLaunchForm() {
         body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({}));
+      noteBusyResponse(res);
       if (res.status === 429) {
         const remaining = typeof data?.remaining === 'number' ? data.remaining : 0;
         const bucket = typeof data?.bucket === 'string' ? data.bucket : 'desk';
@@ -222,6 +252,7 @@ export function DeskLaunchForm() {
     <form onSubmit={onSubmit} className="rounded-lg border border-border bg-card p-4">
       <p className="mb-3 text-xs text-muted-foreground">
         Up to {DESK_POLICY[depth].minutes} minutes per ticker ({DESK_POLICY[depth].minutes * Math.max(1, tickers.length)} minutes for this batch).
+        {' '}Analysts have up to {DESK_POLICY[depth].analystSeconds} seconds and {DESK_POLICY[depth].toolRounds} tool rounds; later stages have reserved time. Slow providers can still end a run as incomplete.
         {' '}Budget ceiling ${DESK_POLICY[depth].budgetUsd.toFixed(2)} per ticker; actual usage is shown with the report. One Desk batch runs at a time.
       </p>
       <div className="space-y-4">
@@ -351,6 +382,17 @@ export function DeskLaunchForm() {
           Checkpoint
         </label>
 
+        {checkpointError && tickers.length > 0 && (
+          <div className="space-y-2 text-xs text-muted-foreground" role="status">
+            <p>{checkpointError}</p>
+            <button type="button" disabled={retryBlocked || submitting || clearing}
+              onClick={() => setCheckpointRefresh(value => value + 1)}
+              className="rounded border border-border px-2 py-1 disabled:opacity-50">
+              {retryBlocked ? 'Please wait...' : 'Refresh checkpoints'}
+            </button>
+          </div>
+        )}
+
         {resumable.some(item => item.exists) && (
           <div className="space-y-1.5 rounded-md border border-border px-3 py-2">
             <p className="text-[10px] uppercase tracking-wide text-muted-foreground">Saved checkpoints</p>
@@ -361,11 +403,11 @@ export function DeskLaunchForm() {
                 {item.checkpoints.map(saved => (
                   <div key={saved.threadId} className="flex flex-wrap items-center gap-2">
                     <span>{saved.asOf} · {saved.assetType} · {saved.depth} · {saved.analysts.join(', ')}</span>
-                    <button type="button" disabled={submitting} onClick={() => restoreCheckpoint(saved)}
+                    <button type="button" disabled={submitting || clearing || retryBlocked} onClick={() => restoreCheckpoint(saved)}
                       className="text-muted-foreground hover:text-foreground">Resume</button>
                   </div>
                 ))}
-                <button type="button" disabled={submitting} onClick={() => void clearCheckpoint(item.ticker)}
+                <button type="button" disabled={submitting || clearing || retryBlocked} onClick={() => void clearCheckpoint(item.ticker)}
                   className="text-muted-foreground hover:text-foreground">Clear checkpoint</button>
               </div>
             ))}
@@ -379,7 +421,7 @@ export function DeskLaunchForm() {
       <button
         type="submit"
         disabled={
-          submitting ||
+          submitting || clearing || retryBlocked ||
           analysts.length === 0 ||
           (tickers.length === 0 && (draft.trim().length === 0 || draft.trim().length > 10))
         }

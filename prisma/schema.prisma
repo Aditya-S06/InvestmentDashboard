@@ -243,7 +243,13 @@ model PaperTrade {
   user             User             @relation(fields: [userId], references: [id], onDelete: Cascade)
   insightMessage   InsightMessage?  @relation(fields: [insightMessageId], references: [id], onDelete: SetNull)
   fills            PaperTradeFill[]
+  historyClosedQty Decimal          @default(0) @db.Decimal(20, 6)
+  historyOpenQty   Decimal          @default(0) @db.Decimal(20, 6)
+  historyMaxQty    Decimal          @default(0) @db.Decimal(20, 6)
+  historyLastAt    DateTime?
 
+  @@index([userId, createdAt, id])
+  @@index([userId, status, closedAt, id])
   @@index([userId, status])
   @@index([userId, symbol])
   @@index([userId, closedAt])
@@ -265,7 +271,7 @@ model PaperTradeFill {
   updatedAt DateTime      @updatedAt
   trade     PaperTrade    @relation(fields: [tradeId], references: [id], onDelete: Cascade)
 
-  @@index([tradeId, filledAt])
+  @@index([tradeId, filledAt, createdAt, id])
   @@index([filledAt])
 }
 

@@ -28,8 +28,8 @@ export function MacdChart({ data }: { data: TechnicalData | null | undefined }) 
         })}
       </div>
       <div className="flex items-center gap-2 mt-1.5 text-[9px] font-mono">
-        <span className="text-muted-foreground">MACD: <span className="text-foreground">{data?.macd?.toFixed?.(2) ?? '0'}</span></span>
-        <span className="text-muted-foreground">Sig: <span className="text-foreground">{data?.macdSignal?.toFixed?.(2) ?? '0'}</span></span>
+        <span className="text-muted-foreground">MACD: <span className="text-foreground">{data?.macd?.toFixed?.(2) ?? '—'}</span></span>
+        <span className="text-muted-foreground">Sig: <span className="text-foreground">{data?.macdSignal?.toFixed?.(2) ?? '—'}</span></span>
       </div>
     </div>
   );

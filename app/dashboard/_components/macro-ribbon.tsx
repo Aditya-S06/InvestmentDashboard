@@ -32,9 +32,9 @@ export function MacroRibbon({ data }: { data: MacroData | null }) {
       icon: DollarSign,
     },
     {
-      label: 'Fed Funds',
-      value: data?.fedFunds?.value ? data.fedFunds.value.toFixed(2) + '%' : '—',
-      change: 0,
+      label: '3M T-Bill',
+      value: data?.treasury3m?.value ? formatNum(data.treasury3m.value, 2) + '%' : '—',
+      change: data?.treasury3m?.change ?? 0,
       icon: Landmark,
     },
   ];

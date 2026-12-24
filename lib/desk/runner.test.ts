@@ -1,3 +1,4 @@
+vi.mock('@/lib/security/process-admission', async original => ({ ...await original<typeof import('@/lib/security/process-admission')>(), acquireProcessSlot: () => () => {} }));
 import { EventEmitter } from 'events';
 import fs from 'fs';
 import path from 'path';
